@@ -241,3 +241,6 @@ through the CLI and once through `AsyncInstapaper`.
 3. **xAuth bridge:** keep `xauth_access_token` and `login --password` until 2027-09-30, then delete.
 4. **CLI aliases:** hidden `star`/`unstar` and the old `--folder unread/starred/archive` values for one release.
 5. **Start date:** wait for the cooldown. Phase 1 starts on or after 2026-12-14 with `instapaper-api>=1.1,<2`; no `exclude-newer-package` exception.
+   *Revised 2026-12-12:* the work was built on 1.0.0 first. The user then asked for a manual review of 1.1.0 and allowed a one-time
+   `exclude-newer-package` exception once it passed (wheel = sdist = GitHub tag, trusted-publishing provenance, diff limited
+   to `upload()` and two categories). See the comment in `pyproject.toml`.

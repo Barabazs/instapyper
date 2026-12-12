@@ -6,6 +6,9 @@ requires-python = ">=3.10"
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P1W"
 
+[options.exclude-newer-package]
+instapaper-api = "2026-12-07T20:00:00Z"
+
 [[package]]
 name = "anyio"
 version = "4.14.2"
@@ -251,11 +254,11 @@ wheels = [
 
 [[package]]
 name = "instapaper-api"
-version = "1.0.0"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/73/00/0e3f52eb61d5541ee31ea23eaa420ee18479d1f936532391953ec4b813ab/instapaper_api-1.0.0.tar.gz", hash = "sha256:34103b4684f64594eecfae44600079cf72e27bde5605a46ada660013f8915297", size = 15415, upload-time = "2026-09-29T14:20:25.97Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/43/c1dfc8f2b4dd086996af6440b021cef519436cb1f2908d4ca724d2ae5fbb/instapaper_api-1.1.0.tar.gz", hash = "sha256:f59bc0b5ab4dbe87e27d9acc05e8e23ed1b5613b95de04794cb48a014798841b", size = 16949, upload-time = "2026-12-07T19:46:18.815Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/75/f2/8e35bcd7e7be59c04849f4b339e2d2dcdcbc13bdb17dc9a7d966b44b343c/instapaper_api-1.0.0-py3-none-any.whl", hash = "sha256:9a4a5d655e32773186581fe53dbff1dc29911f322ef2bd1843f3e02169174fa0", size = 18914, upload-time = "2026-09-29T14:20:24.646Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/f7/ce98e377e1725b2c1e2c6c11bd4065774eace6b696c5ff5bf42c7820e44a/instapaper_api-1.1.0-py3-none-any.whl", hash = "sha256:b25c1add23ac3c9d9a08b27b8bee64ce56f9c41e205a6aebf43c7151fff96d3d", size = 20432, upload-time = "2026-12-07T19:46:17.568Z" },
 ]
 
 [[package]]
@@ -293,7 +296,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.25" },
-    { name = "instapaper-api", specifier = ">=1.0,<2" },
+    { name = "instapaper-api", specifier = ">=1.1,<2" },
     { name = "keyring", marker = "extra == 'all'", specifier = ">=25.0" },
     { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0" },
     { name = "rich", marker = "extra == 'all'", specifier = ">=13.0" },
