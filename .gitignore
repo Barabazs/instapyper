@@ -217,3 +217,5 @@ __marimo__/
 
 # Claude Code session handoffs (also keeps hatchling from packing them into local sdists)
 .handoffs/
+# Agent papercut log (local only)
+PAPERCUTS.md
