@@ -8,12 +8,16 @@ the same resources, method names, parameters, validation, and return types (the 
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.parse
+import uuid
 from collections.abc import AsyncIterator, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, Literal
 
+import anyio.to_thread
 import httpx
 from instapaper import (
     APIError,
@@ -74,6 +78,81 @@ def _query_string(params: Mapping[str, Any] | None) -> str:
     )
 
 
+UploadContentType = Literal["text/plain", "text/markdown"]
+UPLOAD_CONTENT_TYPES = ("text/plain", "text/markdown")
+_UPLOAD_EXTENSIONS: dict[str, UploadContentType] = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+}
+
+
+def _read_upload(
+    file: str | os.PathLike[str] | bytes | IO[bytes], filename: str | None
+) -> tuple[bytes, str]:
+    """The bytes to upload and their filename."""
+    if isinstance(file, (str, os.PathLike)):
+        path = str(os.fspath(file))
+        with open(path, "rb") as handle:
+            content = handle.read()
+        return content, filename or os.path.basename(path)
+    if isinstance(file, (bytes, bytearray)):
+        content = bytes(file)
+        name = None
+    else:
+        content = file.read()
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        name = getattr(file, "name", None)
+        name = os.path.basename(name) if isinstance(name, str) else None
+    filename = filename or name
+    if not filename:
+        raise ValueError(
+            "filename is required when uploading bytes or a file object without a name"
+        )
+    return content, filename
+
+
+# --- Multipart encoding. Matches the SDK's private helpers in instapaper/_http.py. ---
+
+
+@dataclass(frozen=True)
+class _FilePart:
+    """A file in a multipart form."""
+
+    filename: str
+    content: bytes
+    content_type: str
+
+
+def _quote_form_name(value: str) -> str:
+    # Escape the way browsers do, so a name can't break out of its quotes.
+    return value.replace("\r", "%0D").replace("\n", "%0A").replace('"', "%22")
+
+
+def _encode_multipart(form: Mapping[str, str | _FilePart]) -> tuple[bytes, str]:
+    """Encode fields and files as multipart/form-data. Returns (body, content type)."""
+    boundary = uuid.uuid4().hex
+    while any(isinstance(v, _FilePart) and boundary.encode() in v.content for v in form.values()):
+        boundary = uuid.uuid4().hex
+
+    chunks: list[bytes] = []
+    for name, value in form.items():
+        disposition = f'form-data; name="{_quote_form_name(name)}"'
+        if isinstance(value, _FilePart):
+            disposition += f'; filename="{_quote_form_name(value.filename)}"'
+            headers = (
+                f"Content-Disposition: {disposition}\r\nContent-Type: {value.content_type}\r\n"
+            )
+            content = value.content
+        else:
+            headers = f"Content-Disposition: {disposition}\r\n"
+            content = value.encode("utf-8")
+        chunks.append(f"--{boundary}\r\n{headers}\r\n".encode() + content + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
 def _decode_body(body: bytes) -> Any:
     """JSON when possible, raw text otherwise, None when empty."""
     if not body or not body.strip():
@@ -103,6 +182,7 @@ class _AsyncRequester:
         *,
         params: Mapping[str, Any] | None = None,
         json_body: Mapping[str, Any] | None = None,
+        form: Mapping[str, str | _FilePart] | None = None,
     ) -> Any:
         url = f"{self.base_url}/api/2{path}"
         query = _query_string(params)
@@ -115,7 +195,9 @@ class _AsyncRequester:
             "User-Agent": USER_AGENT,
         }
         content: bytes | None = None
-        if json_body is not None:
+        if form is not None:
+            content, headers["Content-Type"] = _encode_multipart(form)
+        elif json_body is not None:
             content = json.dumps(json_body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         elif method in _BODY_METHODS:
@@ -145,8 +227,9 @@ class _AsyncRequester:
         *,
         params: Mapping[str, Any] | None = None,
         json_body: Mapping[str, Any] | None = None,
+        form: Mapping[str, str | _FilePart] | None = None,
     ) -> Mapping[str, Any]:
-        data = await self.request(method, path, params=params, json_body=json_body)
+        data = await self.request(method, path, params=params, json_body=json_body, form=form)
         if not isinstance(data, Mapping):
             raise APIError(200, "The API returned an unexpected response", data)
         return data
@@ -158,7 +241,7 @@ class _AsyncResource:
 
 
 class AsyncBookmarks(_AsyncResource):
-    """List, save, update, move, like, tag, delete, and read bookmarks."""
+    """List, save, upload, update, move, like, tag, delete, and read bookmarks."""
 
     async def list(
         self,
@@ -295,6 +378,49 @@ class AsyncBookmarks(_AsyncResource):
             body["tags"] = [{"name": name} for name in tags]
         return Bookmark.from_dict(
             await self._requester.request_object("POST", "/bookmarks", json_body=body)
+        )
+
+    async def upload(
+        self,
+        file: str | os.PathLike[str] | bytes | IO[bytes],
+        *,
+        filename: str | None = None,
+        content_type: UploadContentType | None = None,
+        folder_id: int | None = None,
+        archived: bool | None = None,
+        tags: Iterable[str] | None = None,
+    ) -> Bookmark:
+        """Save a plain text or Markdown file as a bookmark. Requires a Premium account.
+
+        ``file`` is a path, the file's bytes, or a binary file object; paths and file objects
+        are read on a worker thread. ``filename`` is required with bytes. The content type
+        comes from a ``.txt``, ``.md`` or ``.markdown`` extension unless you pass
+        ``content_type``. ``archived`` is ignored when ``folder_id`` is set. Uploading a file
+        the account already has returns the existing bookmark instead of creating a duplicate.
+        """
+        if isinstance(file, (bytes, bytearray)):
+            content, name = _read_upload(file, filename)
+        else:
+            content, name = await anyio.to_thread.run_sync(_read_upload, file, filename)
+        if content_type is None:
+            content_type = _UPLOAD_EXTENSIONS.get(os.path.splitext(name)[1].lower())
+            if content_type is None:
+                raise ValueError(
+                    "Only plain text and Markdown files can be uploaded. "
+                    "Use a .txt, .md or .markdown filename, or pass content_type."
+                )
+        elif content_type not in UPLOAD_CONTENT_TYPES:
+            raise ValueError(f"content_type must be one of: {', '.join(UPLOAD_CONTENT_TYPES)}")
+
+        form: dict[str, str | _FilePart] = {"file": _FilePart(name, content, content_type)}
+        if folder_id is not None:
+            form["folder_id"] = str(int(folder_id))
+        if archived is not None:
+            form["archived"] = "1" if archived else "0"
+        if tags is not None:
+            form["tags"] = json.dumps([{"name": tag} for tag in tags])
+        return Bookmark.from_dict(
+            await self._requester.request_object("POST", "/bookmarks/upload", form=form)
         )
 
     async def update(

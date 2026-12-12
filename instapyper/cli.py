@@ -1069,6 +1069,107 @@ def bookmarks_add(
     quiet_print(f"ID: {bookmark.id}")
 
 
+_UPLOAD_TYPES = {".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown"}
+
+
+@bookmarks_app.command(
+    "upload",
+    help="""Save a plain text or Markdown file as a bookmark (Instapaper Premium).
+
+The type comes from the extension (.txt, .md, .markdown) unless --content-type is given.
+Uploading a file you already have returns the existing bookmark.
+
+Examples:
+  instapyper bookmarks upload notes.md
+  instapyper bookmarks upload essay.txt -F Reading --tags "drafts,mine"
+  pbpaste | instapyper bookmarks upload - --filename clip.md
+""",
+)
+def bookmarks_upload(
+    file: Annotated[str, typer.Argument(help="File to upload (use '-' to read from stdin)")],
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Name to save it under (required with '-')"),
+    ] = None,
+    content_type: Annotated[
+        str | None,
+        typer.Option(
+            "--content-type", help="text/plain or text/markdown (default: from the extension)"
+        ),
+    ] = None,
+    folder: Annotated[str | None, typer.Option("--folder", "-F", help="Folder ID or name")] = None,
+    tags: Annotated[str | None, typer.Option("--tags", help="Comma-separated tags")] = None,
+    archive: Annotated[
+        bool, typer.Option("--archive", help="Save straight to the archive")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", "-j", help="Output as JSON")] = False,
+) -> None:
+    # Validate everything before reading the token or touching the network.
+    if archive and folder:
+        error_with_hint("--archive and --folder can't be combined.", "Pick one destination.")
+        raise typer.Exit(2) from None
+    if content_type is not None and content_type not in ("text/plain", "text/markdown"):
+        error_with_hint(
+            f"Unsupported content type: {content_type}", "Use text/plain or text/markdown."
+        )
+        raise typer.Exit(2) from None
+
+    if file == "-":
+        if not filename:
+            error_with_hint(
+                "Reading from stdin needs a name.",
+                "Add --filename, for example: --filename notes.md",
+            )
+            raise typer.Exit(2) from None
+        if sys.stdin.isatty():
+            error_with_hint(
+                "No file on stdin.", "Pipe one in: cat notes.md | instapyper bookmarks upload -"
+            )
+            raise typer.Exit(2) from None
+        content = sys.stdin.buffer.read()
+        name = filename
+    else:
+        path = Path(file)
+        try:
+            content = path.read_bytes()
+        except OSError as e:
+            error_with_hint(f"Can't read {file}: {e.strerror or e}", "Check the path.")
+            raise typer.Exit(2) from None
+        name = filename or path.name
+
+    if content_type is None and Path(name).suffix.lower() not in _UPLOAD_TYPES:
+        error_with_hint(
+            f"Can't tell the type of '{name}'.",
+            "Only .txt, .md and .markdown files can be uploaded, or pass --content-type.",
+        )
+        raise typer.Exit(2) from None
+
+    client = get_client()
+    try:
+        folder_id = _resolve_folder(client, folder) if folder else None
+        bookmark = client.bookmarks.upload(
+            content,
+            filename=name,
+            content_type=content_type,
+            folder_id=folder_id,
+            archived=True if archive else None,
+            tags=_split_csv(tags) or None,
+        )
+    except PermissionDeniedError as e:
+        handle_error(e, "Uploading files needs an Instapaper Premium account.")
+        raise typer.Exit(1) from None
+    except InstapaperError as e:
+        handle_error(e)
+        raise typer.Exit(1) from None
+
+    if json_output:
+        _print_json(_bookmark_json(bookmark))
+        return
+
+    quiet_print(f"Uploaded: {bookmark.title or name}")
+    quiet_print(f"ID: {bookmark.id}")
+
+
 @bookmarks_app.command(
     "delete",
     help="""Delete one or more bookmarks.
@@ -1911,6 +2012,7 @@ def cheatsheet() -> None:
   instapyper bookmarks list --tag tech  # list bookmarks with a tag
   instapyper bookmarks list --all     # list from all folders
   instapyper bookmarks add URL        # add a new bookmark
+  instapyper bookmarks upload FILE    # save a .txt/.md file (Premium)
   instapyper bookmarks archive ID     # archive a bookmark
   instapyper bookmarks like ID        # like a bookmark
   instapyper bookmarks tag ID --add x # tag a bookmark

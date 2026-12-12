@@ -35,6 +35,16 @@ FOLDER_2 = {**FOLDER, "id": 6, "title": "Tech Stuff", "slug": "tech-stuff", "pos
 TAG_2 = {"id": 8, "name": "inbox", "slug": "inbox", "count": 1}
 
 
+def _body(raw: bytes | None) -> Any:
+    """JSON bodies as data; anything else (multipart uploads) as raw bytes."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
 @dataclass
 class Call:
     method: str
@@ -64,7 +74,7 @@ class FakeAPI:
         url = urlsplit(request.url)
         path = url.path.removeprefix("/api/2")
         query = {key: values[0] for key, values in parse_qs(url.query).items()}
-        call = Call(request.method, path, query, request.json())
+        call = Call(request.method, path, query, _body(request.body))
         self.calls.append(call)
         route = self.routes.get((request.method, path))
         if route is None:
@@ -150,7 +160,10 @@ class TestVersionAndHelp:
     @pytest.mark.parametrize(
         ("group", "commands"),
         [
-            ("bookmarks", ["list", "add", "delete", "like", "unlike", "tag", "edit", "sync"]),
+            (
+                "bookmarks",
+                ["list", "add", "upload", "delete", "like", "unlike", "tag", "edit", "sync"],
+            ),
             ("folders", ["list", "create", "delete", "order"]),
             ("highlights", ["list", "create", "delete"]),
             ("tags", ["list", "create", "rename"]),
@@ -602,6 +615,98 @@ class TestBookmarksAdd:
         result = invoke("bookmarks", "add", "nope")
         assert result.exit_code == 1
         assert "Invalid URL" in result.stderr
+
+
+class TestBookmarksUpload:
+    @staticmethod
+    def part(name: str, value: str) -> bytes:
+        return f'name="{name}"\r\n\r\n{value}\r\n'.encode()
+
+    def test_markdown_file(self, api: FakeAPI, tmp_path: Path) -> None:
+        f = tmp_path / "notes.md"
+        f.write_bytes(b"# Notes\n\nbody")
+        api.on("POST", "/bookmarks/upload", BOOKMARK)
+        result = invoke("bookmarks", "upload", str(f))
+        assert result.exit_code == 0, result.output
+        body = api.calls[0].body
+        assert b'name="file"; filename="notes.md"\r\nContent-Type: text/markdown' in body
+        assert b"# Notes\n\nbody" in body
+        assert b'name="folder_id"' not in body
+        assert b'name="archived"' not in body
+        assert "ID: 101" in result.stdout
+
+    def test_folder_tags_and_json(self, api: FakeAPI, tmp_path: Path) -> None:
+        f = tmp_path / "essay.TXT"
+        f.write_bytes(b"text")
+        api.on("GET", "/folders", {"folders": [FOLDER]})
+        api.on("POST", "/bookmarks/upload", BOOKMARK)
+        result = invoke("bookmarks", "upload", str(f), "-F", "Reading", "--tags", "a, b", "--json")
+        assert result.exit_code == 0, result.output
+        body = api.find("POST", "/bookmarks/upload")[0].body
+        assert b"Content-Type: text/plain" in body
+        assert self.part("folder_id", "5") in body
+        assert self.part("tags", '[{"name": "a"}, {"name": "b"}]') in body
+        assert json.loads(result.stdout)["id"] == 101
+
+    def test_archive(self, api: FakeAPI, tmp_path: Path) -> None:
+        f = tmp_path / "a.txt"
+        f.write_bytes(b"x")
+        api.on("POST", "/bookmarks/upload", BOOKMARK)
+        assert invoke("bookmarks", "upload", str(f), "--archive").exit_code == 0
+        assert self.part("archived", "1") in api.calls[0].body
+
+    def test_stdin_with_filename(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks/upload", BOOKMARK)
+        result = invoke("bookmarks", "upload", "-", "--filename", "clip.md", input="hello")
+        assert result.exit_code == 0, result.output
+        assert b'filename="clip.md"' in api.calls[0].body
+        assert b"\r\n\r\nhello\r\n" in api.calls[0].body
+
+    def test_content_type_overrides_extension(self, api: FakeAPI, tmp_path: Path) -> None:
+        f = tmp_path / "README"
+        f.write_bytes(b"x")
+        api.on("POST", "/bookmarks/upload", BOOKMARK)
+        result = invoke("bookmarks", "upload", str(f), "--content-type", "text/markdown")
+        assert result.exit_code == 0, result.output
+        assert b"Content-Type: text/markdown" in api.calls[0].body
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["-"], "needs a name"),
+            (["{missing}"], "Can't read"),
+            (["{pdf}"], "Can't tell the type"),
+            (["{txt}", "--content-type", "text/html"], "Unsupported content type"),
+            (["{txt}", "--archive", "-F", "Reading"], "can't be combined"),
+        ],
+    )
+    def test_bad_input_exits_2_before_any_request(
+        self, args: list[str], message: str, tmp_path: Path
+    ) -> None:
+        # No api fixture: not logged in, so reaching the network would exit 1 instead.
+        (tmp_path / "a.pdf").write_bytes(b"x")
+        (tmp_path / "a.txt").write_bytes(b"x")
+        paths = {
+            "missing": tmp_path / "nope.md",
+            "pdf": tmp_path / "a.pdf",
+            "txt": tmp_path / "a.txt",
+        }
+        result = invoke("bookmarks", "upload", *[a.format(**paths) for a in args])
+        assert result.exit_code == 2
+        assert message in result.stderr
+
+    def test_premium_hint(self, api: FakeAPI, tmp_path: Path) -> None:
+        f = tmp_path / "a.txt"
+        f.write_bytes(b"x")
+        api.on(
+            "POST",
+            "/bookmarks/upload",
+            {"error": {"code": 403, "message": "Premium required"}},
+            status=403,
+        )
+        result = invoke("bookmarks", "upload", str(f))
+        assert result.exit_code == 1
+        assert "Premium" in result.stderr
 
 
 class TestBookmarkActions:

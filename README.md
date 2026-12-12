@@ -46,6 +46,9 @@ async def main():
         await client.bookmarks.like(saved.id)
         await client.bookmarks.archive(saved.id)
 
+        # A .txt or .md file (path, bytes or file object); Premium only
+        await client.bookmarks.upload("notes.md", tags=["drafts"])
+
         async for bookmark in client.bookmarks.iterate(section="archive"):
             ...  # pages through everything
 
@@ -94,6 +97,7 @@ Network failures raise `InstapaperConnectionError`.
 instapyper login                         # paste a personal access token
 instapyper bookmarks list                # home; -F archive|liked|<folder>, --tag, --all
 instapyper bookmarks add https://example.com --tags "tech,ai" -F Reading
+instapyper bookmarks upload notes.md     # .txt or .md file; Premium
 instapyper bookmarks archive 12345 67890
 instapyper bookmarks tag 12345 --add later --remove inbox
 instapyper bookmarks sync --since 2026-12-01 --json   # local time; or a Unix timestamp

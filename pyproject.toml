@@ -20,6 +20,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "anyio>=3",
     "httpx>=0.25",
     "instapaper-api>=1.1,<2",
 ]

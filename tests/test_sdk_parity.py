@@ -8,7 +8,9 @@ The surface test fails as soon as an SDK upgrade adds or changes a public method
 from __future__ import annotations
 
 import inspect
+import io
 import json
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +33,7 @@ from .payloads import BOOKMARK, BOOKMARK_2, FOLDER, HIGHLIGHT, PARSED, TAG, TOKE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from pytest_httpx import HTTPXMock
 
@@ -200,6 +203,34 @@ CASES = [
     Case("highlights delete", "highlights", "delete", args=(9,), responses=[(200, None)]),
 ]
 
+UPLOAD_CASES = [
+    Case(
+        "upload markdown bytes, every option",
+        "bookmarks",
+        "upload",
+        args=(b"# Title\n\nBody",),
+        kwargs={"filename": "notes.MD", "folder_id": 5, "archived": True, "tags": ["a", "b c"]},
+    ),
+    Case(
+        "upload text bytes", "bookmarks", "upload", args=(b"plain",), kwargs={"filename": "a.txt"}
+    ),
+    Case(
+        "upload content_type overrides the extension",
+        "bookmarks",
+        "upload",
+        args=(b"x",),
+        kwargs={"filename": "README", "content_type": "text/markdown", "archived": False},
+    ),
+    Case(
+        "upload escapes the filename",
+        "bookmarks",
+        "upload",
+        args=(bytearray(b"x"),),
+        kwargs={"filename": 'we"ird\r\nname.txt'},
+    ),
+]
+CASES += UPLOAD_CASES
+
 # Calls both clients must reject before sending anything.
 INVALID_CALLS = [
     ("bookmarks", "list", (), {"folder_id": 1, "tag": "x"}),
@@ -221,6 +252,9 @@ INVALID_CALLS = [
     ("folders", "reorder", ({},), {}),
     ("folders", "reorder", ({1: 0},), {}),
     ("highlights", "create", (1, "  "), {}),
+    ("bookmarks", "upload", (b"x",), {}),
+    ("bookmarks", "upload", (b"x",), {"filename": "a.pdf"}),
+    ("bookmarks", "upload", (b"x",), {"filename": "a.txt", "content_type": "text/html"}),
 ]
 
 # Error responses both clients must turn into the same exception.
@@ -249,6 +283,22 @@ def _encode(body: Any) -> bytes:
     return json.dumps(body).encode()
 
 
+@pytest.fixture(autouse=True)
+def fixed_multipart_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both clients draw the boundary from uuid.uuid4(); pin it so bodies compare byte for byte."""
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=0xB0B))
+
+
+def _body(raw: bytes | None) -> Any:
+    """JSON bodies compare as data, anything else (multipart) as raw bytes."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
 @dataclass(frozen=True)
 class Sent:
     """The parts of a request that must match between clients."""
@@ -271,7 +321,7 @@ def _run_sync(case_resource: str | None, method: str, args: tuple, kwargs: dict,
                 url=request.url,
                 authorization=request.headers.get("Authorization", ""),
                 content_type=request.headers.get("Content-Type"),
-                body=request.json(),
+                body=_body(request.body),
             )
         )
         status, body = queue.pop(0)
@@ -307,7 +357,7 @@ async def _run_async(
                 url=str(request.url),
                 authorization=request.headers.get("Authorization", ""),
                 content_type=request.headers.get("Content-Type"),
-                body=json.loads(request.content) if request.content else None,
+                body=_body(request.content),
             )
         )
         status, body = queue.pop(0)
@@ -475,3 +525,71 @@ async def test_base_url_override(httpx_mock: HTTPXMock) -> None:
     )
     async with AsyncInstapaper(TOKEN, base_url="http://localhost:9999/") as client:
         assert (await client.me()).id == 1
+
+
+class _TextFile(io.StringIO):
+    name = "text.md"
+
+
+def _named_file(_: Path) -> io.BytesIO:
+    f = io.BytesIO(b"named")
+    f.name = "/some/dir/named.txt"
+    return f
+
+
+def _on_disk(tmp_path: Path) -> Path:
+    path = tmp_path / "From Disk.markdown"
+    path.write_bytes(b"# from disk")
+    return path
+
+
+# Inputs that are consumed when read, so each client gets a fresh one from the factory.
+UPLOAD_INPUTS: list[tuple[str, Callable[[Path], Any], dict[str, Any]]] = [
+    ("path as str", lambda tmp: str(_on_disk(tmp)), {}),
+    ("PathLike", _on_disk, {}),
+    ("path with filename override", _on_disk, {"filename": "renamed.txt"}),
+    ("file object with a name", _named_file, {}),
+    ("file object without a name", lambda _: io.BytesIO(b"anon"), {}),
+    ("unnamed file object, filename given", lambda _: io.BytesIO(b"anon"), {"filename": "f.md"}),
+    ("text-mode file object", lambda _: _TextFile("héllo"), {}),
+    ("missing path", lambda tmp: tmp / "nope.txt", {}),
+]
+
+
+@pytest.mark.parametrize(
+    ("make", "kwargs"), [i[1:] for i in UPLOAD_INPUTS], ids=[i[0] for i in UPLOAD_INPUTS]
+)
+async def test_upload_input_parity(
+    make: Callable[[Path], Any], kwargs: dict[str, Any], tmp_path: Path, httpx_mock: HTTPXMock
+) -> None:
+    responses = [(200, BOOKMARK)]
+    sync_sent, sync_outcome = _run_sync("bookmarks", "upload", (make(tmp_path),), kwargs, responses)
+    async_sent, async_outcome = await _run_async(
+        httpx_mock, "bookmarks", "upload", (make(tmp_path),), kwargs, responses
+    )
+    assert async_outcome == sync_outcome
+    assert async_sent == sync_sent
+
+
+async def test_upload_reads_files_off_the_event_loop(
+    tmp_path: Path, httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from instapyper import async_client
+
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    real = async_client._read_upload
+
+    def spy(*args: Any) -> Any:
+        seen.append(threading.get_ident())
+        return real(*args)
+
+    monkeypatch.setattr(async_client, "_read_upload", spy)
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"x")
+    httpx_mock.add_response(json=BOOKMARK)
+    async with AsyncInstapaper(TOKEN) as client:
+        await client.bookmarks.upload(path)
+    assert seen and seen[0] != loop_thread
