@@ -98,12 +98,36 @@ def test_warns_deprecated(httpx_mock: HTTPXMock) -> None:
         xauth_access_token("ck", "cs", "u", "p")
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_bad_credentials(httpx_mock: HTTPXMock, status: int) -> None:
-    httpx_mock.add_response(url=XAUTH_URL, status_code=status, text="Invalid xAuth credentials.")
+def test_bad_credentials(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(url=XAUTH_URL, status_code=401, text="Invalid xAuth credentials.")
     with pytest.raises(AuthenticationError, match="Invalid username or password") as info:
         xauth_access_token("ck", "cs", "u", "wrong")
-    assert info.value.status == status
+    assert info.value.status == 401
+    assert "Instapaper said: Invalid xAuth credentials." in str(info.value)
+
+
+def test_forbidden_mentions_the_consumer_key(httpx_mock: HTTPXMock) -> None:
+    # A 403 can mean the consumer key isn't enabled for xAuth, which no password fixes.
+    httpx_mock.add_response(url=XAUTH_URL, status_code=403, text="Not allowed.")
+    with pytest.raises(AuthenticationError, match="consumer key is allowed to use xAuth") as info:
+        xauth_access_token("ck", "cs", "u", "p")
+    assert info.value.status == 403
+    assert "Instapaper said: Not allowed." in str(info.value)
+
+
+def test_error_never_repeats_the_password(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(url=XAUTH_URL, status_code=401, text="Bad password hunter2 for u")
+    with pytest.raises(AuthenticationError) as info:
+        xauth_access_token("ck", "cs", "u", "hunter2")
+    assert "hunter2" not in str(info.value)
+    assert "Bad password *** for u" in str(info.value)
+
+
+def test_error_without_body(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(url=XAUTH_URL, status_code=401)
+    with pytest.raises(AuthenticationError) as info:
+        xauth_access_token("ck", "cs", "u", "p")
+    assert str(info.value).endswith("Invalid username or password")
 
 
 def test_other_error_status(httpx_mock: HTTPXMock) -> None:

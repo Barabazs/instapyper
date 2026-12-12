@@ -118,9 +118,21 @@ def xauth_access_token(
         raise InstapaperConnectionError(f"Could not reach Instapaper: {error}") from error
 
     if response.status_code in (401, 403):
-        raise AuthenticationError(
-            response.status_code, "Invalid username or password", response.text or None
-        )
+        # Instapaper doesn't document which of the two means a wrong password, and a 403 can also
+        # mean the consumer key isn't enabled for xAuth, so say so and pass on its own words.
+        if response.status_code == 401:
+            message = "Invalid username or password"
+        else:
+            message = (
+                "Login refused: check the username and password, "
+                "and that this consumer key is allowed to use xAuth"
+            )
+        detail = response.text.strip()
+        if password:
+            detail = detail.replace(password, "***")  # never let an echoed password into a message
+        if detail:
+            message = f"{message} (Instapaper said: {detail[:200]})"
+        raise AuthenticationError(response.status_code, message, response.text or None)
     if response.status_code != 200:
         raise APIError(
             response.status_code,
