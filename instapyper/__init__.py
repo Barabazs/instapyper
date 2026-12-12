@@ -18,7 +18,7 @@ Usage (async):
             print(bookmark.title)
 """
 
-__version__ = "0.0.8"
+__version__ = "0.0.9"
 
 from instapaper import (  # noqa: E402
     AccessToken,
