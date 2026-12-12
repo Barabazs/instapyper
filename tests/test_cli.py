@@ -1,995 +1,876 @@
-"""Tests for the CLI."""
+"""Tests for the CLI.
+
+Commands run against the official SDK's real client, wired to an in-memory fake of the v2 API
+through the SDK's Transport hook, so request building and model parsing are exercised too.
+Every test gets its own config directory and an empty fake keyring.
+"""
+
+from __future__ import annotations
 
 import json
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+import os
+import stat
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
+import instapaper
 import pytest
+from instapaper import HTTPRequest, HTTPResponse, InstapaperConnectionError
 from typer.testing import CliRunner
 
+from instapyper import AuthenticationError, cli
 from instapyper.cli import app
-from instapyper.exceptions import InstapaperError
-from instapyper.models import Tag
 
-from .conftest import (
-    CONSUMER_KEY,
-    CONSUMER_SECRET,
-    OAUTH_TOKEN,
-    OAUTH_TOKEN_SECRET,
-    USERNAME,
-)
+from .payloads import BOOKMARK, BOOKMARK_2, FOLDER, HIGHLIGHT, PARSED, TAG, TOKEN
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 runner = CliRunner()
 
+ME = {"id": 42, "username": "reader@example.com", "premium": True}
+FOLDER_2 = {**FOLDER, "id": 6, "title": "Tech Stuff", "slug": "tech-stuff", "position": 2}
+TAG_2 = {"id": 8, "name": "inbox", "slug": "inbox", "count": 1}
 
-@pytest.fixture
-def mock_config(tmp_path: Path) -> Path:
-    """Create a mock config file with credentials."""
-    config_dir = tmp_path / "instapyper"
-    config_dir.mkdir()
-    config_file = config_dir / "config.json"
-    config_file.write_text(
-        json.dumps(
-            {
-                "consumer_key": CONSUMER_KEY,
-                "consumer_secret": CONSUMER_SECRET,
-                "oauth_token": OAUTH_TOKEN,
-                "oauth_token_secret": OAUTH_TOKEN_SECRET,
-            }
-        )
+
+@dataclass
+class Call:
+    method: str
+    path: str
+    query: dict[str, str]
+    body: Any
+
+
+Responder = Callable[[Call], tuple[int, Any]]
+
+
+class FakeAPI:
+    """An in-memory /api/2: routes (method, path) to canned responses and records calls."""
+
+    def __init__(self) -> None:
+        self.routes: dict[tuple[str, str], list[tuple[int, Any]] | Responder] = {}
+        self.calls: list[Call] = []
+
+    def on(self, method: str, path: str, *responses: Any, status: int = 200) -> None:
+        """Answer with these bodies in order (the last one repeats)."""
+        self.routes[(method, path)] = [(status, body) for body in responses] or [(status, None)]
+
+    def on_call(self, method: str, path: str, responder: Responder) -> None:
+        self.routes[(method, path)] = responder
+
+    def __call__(self, request: HTTPRequest) -> HTTPResponse:
+        url = urlsplit(request.url)
+        path = url.path.removeprefix("/api/2")
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        call = Call(request.method, path, query, request.json())
+        self.calls.append(call)
+        route = self.routes.get((request.method, path))
+        if route is None:
+            status, body = 404, {"error": {"code": 404, "message": f"No route {path}"}}
+        elif callable(route):
+            status, body = route(call)
+        else:
+            status, body = route.pop(0) if len(route) > 1 else route[0]
+        payload = b"" if body is None else json.dumps(body).encode()
+        return HTTPResponse(status=status, body=payload)
+
+    def find(self, method: str, path: str) -> list[Call]:
+        return [c for c in self.calls if c.method == method and c.path == path]
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Own config dir, no credential env vars, and an in-memory keyring."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    for var in (
+        "INSTAPAPER_ACCESS_TOKEN",
+        "INSTAPAPER_INSTAPARSER_KEY",
+        "INSTAPAPER_CONSUMER_KEY",
+        "INSTAPAPER_CONSUMER_SECRET",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    keyring: dict[str, str] = {}
+    monkeypatch.setattr(cli, "_keyring_available", lambda: True)
+    monkeypatch.setattr(cli, "_get_from_keyring", keyring.get)
+    monkeypatch.setattr(
+        cli, "_set_in_keyring", lambda key, value: keyring.__setitem__(key, value) or True
     )
-    return config_file
+    monkeypatch.setattr(cli, "_delete_from_keyring", lambda key: keyring.pop(key, None))
+    return keyring
 
 
 @pytest.fixture
-def mock_client() -> MagicMock:
-    """Create a mock Instapaper client."""
-    client = MagicMock()
-    client.oauth_token = OAUTH_TOKEN
-    client.oauth_token_secret = OAUTH_TOKEN_SECRET
-    return client
+def config_path(tmp_path: Path) -> Path:
+    return tmp_path / "xdg" / "instapyper" / "config.json"
 
 
-class TestVersion:
-    """Tests for --version flag."""
+def write_config(path: Path, data: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
 
+
+@pytest.fixture
+def api(monkeypatch: pytest.MonkeyPatch) -> FakeAPI:
+    """A logged-in CLI talking to a FakeAPI. Records the token each client was built with."""
+    fake = FakeAPI()
+    fake.tokens = []  # type: ignore[attr-defined]
+
+    def make_client(token: str, timeout: float = 30) -> instapaper.Instapaper:
+        fake.tokens.append(token)  # type: ignore[attr-defined]
+        return instapaper.Instapaper(token, transport=fake, timeout=timeout)
+
+    monkeypatch.setattr(cli, "Instapaper", make_client)
+    monkeypatch.setenv("INSTAPAPER_ACCESS_TOKEN", TOKEN)
+    return fake
+
+
+def invoke(*args: str, input: str | None = None):
+    return runner.invoke(app, list(args), input=input)
+
+
+def page(*bookmarks: dict, total: int | None = None) -> dict:
+    return {"bookmarks": list(bookmarks), "total": len(bookmarks) if total is None else total}
+
+
+class TestVersionAndHelp:
     def test_version_flag(self) -> None:
-        result = runner.invoke(app, ["--version"])
+        result = invoke("--version")
         assert result.exit_code == 0
         assert "instapyper" in result.stdout
 
-
-class TestHelp:
-    """Tests for --help flag."""
-
-    def test_help_flag(self) -> None:
-        result = runner.invoke(app, ["--help"])
+    def test_help_lists_groups(self) -> None:
+        result = invoke("--help")
         assert result.exit_code == 0
-        assert "Instapaper" in result.stdout
-        assert "bookmarks" in result.stdout
-        assert "folders" in result.stdout
-        assert "highlights" in result.stdout
+        for group in ("bookmarks", "folders", "highlights", "tags"):
+            assert group in result.stdout
 
-    def test_bookmarks_help(self) -> None:
-        result = runner.invoke(app, ["bookmarks", "--help"])
+    @pytest.mark.parametrize(
+        ("group", "commands"),
+        [
+            ("bookmarks", ["list", "add", "delete", "like", "unlike", "tag", "edit", "sync"]),
+            ("folders", ["list", "create", "delete", "order"]),
+            ("highlights", ["list", "create", "delete"]),
+            ("tags", ["list", "create", "rename"]),
+        ],
+    )
+    def test_group_help(self, group: str, commands: list[str]) -> None:
+        result = invoke(group, "--help")
         assert result.exit_code == 0
-        assert "list" in result.stdout
-        assert "add" in result.stdout
-        assert "delete" in result.stdout
+        for command in commands:
+            assert command in result.stdout
 
-    def test_folders_help(self) -> None:
-        result = runner.invoke(app, ["folders", "--help"])
-        assert result.exit_code == 0
-        assert "list" in result.stdout
-        assert "create" in result.stdout
-        assert "delete" in result.stdout
-
-    def test_highlights_help(self) -> None:
-        result = runner.invoke(app, ["highlights", "--help"])
-        assert result.exit_code == 0
-        assert "list" in result.stdout
-        assert "create" in result.stdout
-        assert "delete" in result.stdout
-
-
-class TestCheatsheet:
-    """Tests for cheatsheet command."""
+    def test_star_aliases_are_hidden(self) -> None:
+        result = invoke("bookmarks", "--help")
+        assert "star" not in result.stdout
 
     def test_cheatsheet(self) -> None:
-        result = runner.invoke(app, ["cheatsheet"])
+        result = invoke("cheatsheet")
         assert result.exit_code == 0
         assert "Getting Started" in result.stdout
-        assert "Bookmarks" in result.stdout
-        assert "Bulk Operations" in result.stdout
-        assert "Folders" in result.stdout
+        assert "Folders and Tags" in result.stdout
+
+    def test_completion_invalid_shell(self) -> None:
+        result = invoke("completion", "invalid")
+        assert result.exit_code == 2
+        assert "Unknown shell" in result.stderr
+
+    @pytest.mark.parametrize("flag", ["--no-color", "--quiet", "--debug"])
+    def test_global_flags(self, flag: str) -> None:
+        assert invoke(flag, "--help").exit_code == 0
+
+
+class TestTokenResolution:
+    """Env var, then config access_token, then legacy oauth_token, then keyring."""
+
+    def test_not_logged_in(self) -> None:
+        result = invoke("user")
+        assert result.exit_code == 1
+        assert "Not logged in" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("env", "config", "keyring", "expected"),
+        [
+            ("env-tok", {"access_token": "cfg"}, {"access_token": "kr"}, "env-tok"),
+            (None, {"access_token": "cfg", "oauth_token": "old"}, {}, "cfg"),
+            (None, {"oauth_token": "old", "oauth_token_secret": "s"}, {}, "old"),
+            (None, {"consumer_key": "ck"}, {"access_token": "kr", "oauth_token": "o"}, "kr"),
+            (None, {}, {"oauth_token": "kr-old"}, "kr-old"),
+        ],
+    )
+    def test_lookup_order(
+        self,
+        env: str | None,
+        config: dict,
+        keyring: dict,
+        expected: str,
+        isolated: dict,
+        config_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if env:
+            monkeypatch.setenv("INSTAPAPER_ACCESS_TOKEN", env)
+        if config:
+            write_config(config_path, config)
+        isolated.update(keyring)
+        assert cli.get_access_token() == expected
+
+    def test_legacy_v1_config_works_end_to_end(
+        self, api: FakeAPI, config_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("INSTAPAPER_ACCESS_TOKEN")
+        write_config(
+            config_path,
+            {
+                "consumer_key": "ck",
+                "consumer_secret": "cs",
+                "oauth_token": "v1-token",
+                "oauth_token_secret": "v1-secret",
+            },
+        )
+        api.on("GET", "/me", ME)
+        result = invoke("user")
+        assert result.exit_code == 0, result.output
+        assert api.tokens == ["v1-token"]  # type: ignore[attr-defined]
 
 
 class TestLogin:
-    """Tests for login command."""
-
-    def test_login_no_credentials_no_input(self) -> None:
-        result = runner.invoke(app, ["--no-input", "login"])
-        assert result.exit_code == 1
-        assert "Cannot prompt" in result.stderr
-
-    @patch("instapyper.cli.Instapaper")
-    @patch("instapyper.cli.save_config")
-    @patch("instapyper.cli.load_config")
-    def test_login_with_prompts(
-        self,
-        mock_load: MagicMock,
-        mock_save: MagicMock,
-        mock_instapaper: MagicMock,
-        mock_client: MagicMock,
-    ) -> None:
-        mock_load.return_value = {}
-        mock_instapaper.return_value = mock_client
-        mock_user = MagicMock()
-        mock_user.username = USERNAME
-        mock_client.login.return_value = mock_user
-
-        result = runner.invoke(
-            app,
-            ["login"],
-            input=f"{USERNAME}\npassword\n{CONSUMER_KEY}\n{CONSUMER_SECRET}\n",
+    def test_token_from_stdin(self, api: FakeAPI, config_path: Path) -> None:
+        write_config(
+            config_path,
+            {"consumer_key": "ck", "oauth_token": "old", "oauth_token_secret": "old-s"},
         )
-        assert result.exit_code == 0
-        assert f"Logged in as {USERNAME}" in result.stdout
+        api.on("GET", "/me", ME)
+
+        result = invoke("login", "--token-stdin", input="new-token\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Logged in as reader@example.com" in result.stdout
+        assert api.tokens == ["new-token"]  # type: ignore[attr-defined]
+        saved = json.loads(config_path.read_text())
+        assert saved == {"consumer_key": "ck", "access_token": "new-token"}
+        assert stat.S_IMODE(os.stat(config_path).st_mode) == 0o600
+
+    def test_token_prompt(self, api: FakeAPI, config_path: Path) -> None:
+        api.on("GET", "/me", ME)
+        result = invoke("login", input="typed-token\n")
+        assert result.exit_code == 0, result.output
+        assert json.loads(config_path.read_text())["access_token"] == "typed-token"
+
+    def test_token_file(self, api: FakeAPI, config_path: Path, tmp_path: Path) -> None:
+        api.on("GET", "/me", ME)
+        token_file = tmp_path / "token.txt"
+        token_file.write_text("file-token\n")
+        result = invoke("login", "--token-file", str(token_file))
+        assert result.exit_code == 0, result.output
+        assert json.loads(config_path.read_text())["access_token"] == "file-token"
+
+    def test_missing_token_file(self, tmp_path: Path) -> None:
+        result = invoke("login", "--token-file", str(tmp_path / "nope.txt"))
+        assert result.exit_code == 1
+        assert "Token file not found" in result.stderr
+
+    def test_no_input_without_token(self) -> None:
+        result = invoke("--no-input", "login")
+        assert result.exit_code == 1
+        assert "Cannot prompt for an access token" in result.stderr
+
+    def test_rejected_token_is_not_saved(self, api: FakeAPI, config_path: Path) -> None:
+        api.on(
+            "GET", "/me", {"error": {"code": 401, "message": "Authentication failed"}}, status=401
+        )
+        result = invoke("login", "--token-stdin", input="bad\n")
+        assert result.exit_code == 1
+        assert "Access token rejected" in result.stderr
+        assert not config_path.exists()
+
+    def test_token_and_password_options_conflict(self) -> None:
+        result = invoke("login", "--token-stdin", "--password")
+        assert result.exit_code == 2
+
+    def test_keyring(
+        self, api: FakeAPI, config_path: Path, isolated: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("INSTAPAPER_ACCESS_TOKEN")  # set by the api fixture; it would win
+        write_config(config_path, {"consumer_key": "ck", "oauth_token": "old"})
+        isolated["oauth_token"] = "old-kr"
+        api.on("GET", "/me", ME)
+
+        result = invoke("login", "--keyring", "--token-stdin", input="kr-token\n")
+
+        assert result.exit_code == 0, result.output
+        assert isolated == {"access_token": "kr-token"}
+        # The config file no longer shadows the keyring, and keeps everything else.
+        assert json.loads(config_path.read_text()) == {"consumer_key": "ck"}
+        assert cli.get_access_token() == "kr-token"
+
+    def test_keyring_unavailable(self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cli, "_keyring_available", lambda: False)
+        api.on("GET", "/me", ME)
+        result = invoke("login", "--keyring", "--token-stdin", input="t\n")
+        assert result.exit_code == 1
+        assert "Keyring not available" in result.stderr
+
+
+class TestLoginPassword:
+    @pytest.fixture
+    def xauth(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+        calls: list[tuple] = []
+
+        def fake(ck: str, cs: str, user: str, pw: str, *, timeout: float) -> str:
+            calls.append((ck, cs, user, pw))
+            return "xauth-token"
+
+        monkeypatch.setattr(cli, "xauth_access_token", fake)
+        return calls
+
+    def test_username_and_password_stdin(
+        self,
+        api: FakeAPI,
+        xauth: list,
+        config_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_KEY", "ck")
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_SECRET", "cs")
+        api.on("GET", "/me", ME)
+
+        result = invoke("login", "--username", "me@x.com", "--password-stdin", input="pw\n")
+
+        assert result.exit_code == 0, result.output
+        assert xauth == [("ck", "cs", "me@x.com", "pw")]
+        assert "2027-09-30" in result.stderr
+        assert json.loads(config_path.read_text()) == {
+            "consumer_key": "ck",
+            "consumer_secret": "cs",
+            "access_token": "xauth-token",
+        }
+
+    def test_password_prompts(self, api: FakeAPI, xauth: list) -> None:
+        api.on("GET", "/me", ME)
+        result = invoke("login", "--password", input="me@x.com\npw\nck\ncs\n")
+        assert result.exit_code == 0, result.output
+        assert xauth == [("ck", "cs", "me@x.com", "pw")]
+
+    def test_bad_password(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail(*args: Any, **kwargs: Any) -> str:
+            raise AuthenticationError(401, "Invalid username or password")
+
+        monkeypatch.setattr(cli, "xauth_access_token", fail)
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_KEY", "ck")
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_SECRET", "cs")
+        result = invoke("login", "-u", "me", "--password-stdin", input="wrong\n")
+        assert result.exit_code == 1
+        assert "Authentication failed" in result.stderr
+
+    def test_no_input_without_consumer_credentials(self) -> None:
+        result = invoke("--no-input", "login", "--password")
+        assert result.exit_code == 1
+        assert "Cannot prompt for credentials" in result.stderr
 
 
 class TestLogout:
-    """Tests for logout command."""
-
-    @patch("instapyper.cli._get_from_keyring", return_value=None)
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_no_credentials_anywhere(
-        self, mock_path: MagicMock, mock_keyring_get: MagicMock, tmp_path: Path
-    ) -> None:
-        """No config file and no keyring credentials."""
-        mock_path.return_value = tmp_path / "nonexistent" / "config.json"
-        result = runner.invoke(app, ["logout"])
+    def test_nothing_stored(self) -> None:
+        result = invoke("logout")
         assert result.exit_code == 0
         assert "No credentials stored" in result.stdout
 
-    @patch("instapyper.cli._delete_from_keyring")
-    @patch("instapyper.cli._get_from_keyring", return_value=None)
-    @patch("instapyper.cli.save_config")
-    @patch("instapyper.cli.load_config")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_config_only(
-        self,
-        mock_path: MagicMock,
-        mock_load: MagicMock,
-        mock_save: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_keyring_delete: MagicMock,
-        mock_config: Path,
+    def test_removes_all_tokens_keeps_consumer_keys(
+        self, config_path: Path, isolated: dict
     ) -> None:
-        """Credentials in config file only, not in keyring."""
-        mock_path.return_value = mock_config
-        mock_load.return_value = {
-            "consumer_key": "key",
-            "oauth_token": "token",
-            "oauth_token_secret": "secret",
-        }
+        write_config(
+            config_path,
+            {
+                "consumer_key": "ck",
+                "access_token": "a",
+                "oauth_token": "o",
+                "oauth_token_secret": "s",
+            },
+        )
+        isolated.update({"access_token": "a", "oauth_token": "o", "consumer_key": "ck"})
 
-        result = runner.invoke(app, ["logout", "--force"])
+        result = invoke("logout", "--force")
 
         assert result.exit_code == 0
-        assert "Logged out successfully" in result.stdout
-        # Verify config was saved without oauth tokens but keeping consumer_key
-        mock_save.assert_called_once()
-        saved_config = mock_save.call_args[0][0]
-        assert "oauth_token" not in saved_config
-        assert "oauth_token_secret" not in saved_config
-        assert saved_config.get("consumer_key") == "key"
-        # Verify keyring delete was still called (cleanup)
-        assert mock_keyring_delete.call_count == 2
+        assert json.loads(config_path.read_text()) == {"consumer_key": "ck"}
+        assert isolated == {"consumer_key": "ck"}
 
-    @patch("instapyper.cli._delete_from_keyring")
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_keyring_only(
-        self,
-        mock_path: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_keyring_delete: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """Credentials in keyring only, no config file."""
-        mock_path.return_value = tmp_path / "nonexistent" / "config.json"
-
-        result = runner.invoke(app, ["logout", "--force"])
-
+    def test_keyring_only(self, isolated: dict) -> None:
+        isolated["access_token"] = "a"
+        result = invoke("logout", "--force")
         assert result.exit_code == 0
-        assert "Logged out successfully" in result.stdout
-        # Verify keyring delete was called for both tokens
-        assert mock_keyring_delete.call_count == 2
-        mock_keyring_delete.assert_any_call("oauth_token")
-        mock_keyring_delete.assert_any_call("oauth_token_secret")
+        assert isolated == {}
 
-    @patch("instapyper.cli._delete_from_keyring")
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.save_config")
-    @patch("instapyper.cli.load_config")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_both_config_and_keyring(
-        self,
-        mock_path: MagicMock,
-        mock_load: MagicMock,
-        mock_save: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_keyring_delete: MagicMock,
-        mock_config: Path,
-    ) -> None:
-        """Credentials in both config file and keyring."""
-        mock_path.return_value = mock_config
-        mock_load.return_value = {"oauth_token": "file_token", "oauth_token_secret": "file_secret"}
-
-        result = runner.invoke(app, ["logout", "--force"])
-
-        assert result.exit_code == 0
-        assert "Logged out successfully" in result.stdout
-        # Verify config was saved without oauth tokens
-        mock_save.assert_called_once()
-        saved_config = mock_save.call_args[0][0]
-        assert "oauth_token" not in saved_config
-        assert "oauth_token_secret" not in saved_config
-        # Verify keyring delete was called
-        assert mock_keyring_delete.call_count == 2
-
-    @patch("instapyper.cli._delete_from_keyring")
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.save_config")
-    @patch("instapyper.cli.load_config")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_confirmed_with_prompt(
-        self,
-        mock_path: MagicMock,
-        mock_load: MagicMock,
-        mock_save: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_keyring_delete: MagicMock,
-        mock_config: Path,
-    ) -> None:
-        """User confirms logout when prompted."""
-        mock_path.return_value = mock_config
-        mock_load.return_value = {"oauth_token": "token", "oauth_token_secret": "secret"}
-
-        result = runner.invoke(app, ["logout"], input="y\n")
-
-        assert result.exit_code == 0
-        assert "Logged out successfully" in result.stdout
-        mock_save.assert_called_once()
-        assert mock_keyring_delete.call_count == 2
-
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_cancelled_by_user(
-        self, mock_path: MagicMock, mock_keyring_get: MagicMock, mock_config: Path
-    ) -> None:
-        """User cancels logout when prompted."""
-        mock_path.return_value = mock_config
-
-        result = runner.invoke(app, ["logout"], input="n\n")
-
-        assert result.exit_code == 0
-        assert "Cancelled" in result.stdout
-
-    @patch("instapyper.cli.get_no_input", return_value=True)
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_no_input_without_force_fails(
-        self,
-        mock_path: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_no_input: MagicMock,
-        mock_config: Path,
-    ) -> None:
-        """--no-input without --force should fail."""
-        mock_path.return_value = mock_config
-
-        result = runner.invoke(app, ["logout"])
-
+    def test_no_input_needs_force(self, config_path: Path) -> None:
+        write_config(config_path, {"access_token": "a"})
+        result = invoke("--no-input", "logout")
         assert result.exit_code == 1
-        output = result.stdout + (result.stderr or "")
-        assert "Cannot confirm logout" in output or "force" in output.lower()
 
-    @patch("instapyper.cli._delete_from_keyring")
-    @patch("instapyper.cli.get_no_input", return_value=True)
-    @patch("instapyper.cli._get_from_keyring", return_value="keyring_token")
-    @patch("instapyper.cli.get_config_path")
-    def test_logout_no_input_with_force_succeeds(
-        self,
-        mock_path: MagicMock,
-        mock_keyring_get: MagicMock,
-        mock_no_input: MagicMock,
-        mock_keyring_delete: MagicMock,
-        tmp_path: Path,
-    ) -> None:
-        """--no-input with --force should succeed."""
-        mock_path.return_value = tmp_path / "nonexistent" / "config.json"
-
-        result = runner.invoke(app, ["logout", "--force"])
-
-        assert result.exit_code == 0
-        assert "Logged out successfully" in result.stdout
+    def test_mentions_env_var(self, config_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        write_config(config_path, {"access_token": "a"})
+        monkeypatch.setenv("INSTAPAPER_ACCESS_TOKEN", "x")
+        result = invoke("logout", "--force")
+        assert "still set" in result.stderr
 
 
 class TestUser:
-    """Tests for user command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_user_info(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_user = MagicMock()
-        mock_user.user_id = 12345
-        mock_user.username = USERNAME
-        mock_user.subscription_is_active = True
-        mock_client.get_user.return_value = mock_user
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["user"])
+    def test_shows_user(self, api: FakeAPI) -> None:
+        api.on("GET", "/me", ME)
+        result = invoke("user")
         assert result.exit_code == 0
-        assert "12345" in result.stdout
-        assert USERNAME in result.stdout
+        assert "User ID: 42" in result.stdout
+        assert "Premium: Yes" in result.stdout
+
+    def test_auth_error(self, api: FakeAPI) -> None:
+        api.on(
+            "GET", "/me", {"error": {"code": 401, "message": "Authentication failed"}}, status=401
+        )
+        result = invoke("user")
+        assert result.exit_code == 1
+        assert "Authentication failed" in result.stderr
+
+    def test_connection_error(self, api: FakeAPI) -> None:
+        def down(call: Call) -> tuple[int, Any]:
+            raise InstapaperConnectionError("Could not reach Instapaper: down")
+
+        api.on_call("GET", "/me", down)
+        result = invoke("user")
+        assert result.exit_code == 1
+        assert "Could not reach Instapaper" in result.stderr
 
 
 class TestBookmarksList:
-    """Tests for bookmarks list command."""
+    def test_default_is_home(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page(BOOKMARK))
+        result = invoke("bookmarks", "list")
+        assert result.exit_code == 0, result.output
+        assert api.calls[0].query == {"section": "home", "limit": "25", "offset": "0"}
+        assert "101" in result.stdout
+        assert "Python" in result.stdout
 
-    @patch("instapyper.cli.get_client")
-    def test_list_empty(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_bookmarks.return_value = []
-        mock_get_client.return_value = mock_client
+    def test_json_is_full_model(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page(BOOKMARK, BOOKMARK_2))
+        result = invoke("bookmarks", "list", "--json")
+        data = json.loads(result.stdout)
+        assert [b["id"] for b in data] == [101, 102]
+        assert data[0]["liked"] is True
+        assert data[0]["progress"] == {"percentage": 0.25, "timestamp": 1700000000}
+        assert data[0]["tags"][0]["name"] == "Python"
+        assert data[0]["category"] == 0
 
-        result = runner.invoke(app, ["bookmarks", "list"])
-        assert result.exit_code == 0
+    def test_plain(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page({**BOOKMARK, "title": "Tab\there"}))
+        result = invoke("bookmarks", "list", "--plain")
+        assert result.stdout == "101\tTab here\thttps://example.com/a\t1\t0.25\tPython\n"
+
+    def test_empty(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page())
+        result = invoke("bookmarks", "list")
         assert "No bookmarks found" in result.stdout
 
-    @patch("instapyper.cli.get_client")
-    def test_list_with_bookmarks(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100001
-        mock_bookmark.title = "Test Article"
-        mock_bookmark.url = "https://example.com"
-        mock_bookmark.starred = False
-        mock_bookmark.progress = 0.5
-        mock_bookmark.tags = [Tag(name="tech"), Tag(name="ai")]
-        mock_client.get_bookmarks.return_value = [mock_bookmark]
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "list"])
+    @pytest.mark.parametrize(
+        ("folder", "section", "warns"),
+        [
+            ("archive", "archive", False),
+            ("liked", "liked", False),
+            ("HOME", "home", False),
+            ("unread", "home", True),
+            ("starred", "liked", True),
+        ],
+    )
+    def test_sections(self, api: FakeAPI, folder: str, section: str, warns: bool) -> None:
+        api.on("GET", "/bookmarks", page())
+        result = invoke("bookmarks", "list", "-F", folder)
         assert result.exit_code == 0
-        assert "100001" in result.stdout
-        assert "Test Article" in result.stdout
-        assert "tech,ai" in result.stdout
+        assert api.calls[0].query["section"] == section
+        assert ("now called" in result.stderr) is warns
 
-    @patch("instapyper.cli.get_client")
-    def test_list_json_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100001
-        mock_bookmark.title = "Test Article"
-        mock_bookmark.url = "https://example.com"
-        mock_bookmark.description = "A test"
-        mock_bookmark.starred = True
-        mock_bookmark.progress = 0.0
-        mock_bookmark.tags = [Tag(name="tech", id=42, slug="tech", count=3)]
-        mock_bookmark.extra = {"type": "bookmark"}
-        mock_client.get_bookmarks.return_value = [mock_bookmark]
-        mock_get_client.return_value = mock_client
+    def test_folder_by_name(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER, FOLDER_2]})
+        api.on("GET", "/bookmarks", page(BOOKMARK))
+        result = invoke("bookmarks", "list", "-F", "tech-stuff")
+        assert result.exit_code == 0, result.output
+        assert api.find("GET", "/bookmarks")[0].query["folder_id"] == "6"
 
-        result = runner.invoke(app, ["bookmarks", "list", "--json"])
+    def test_folder_by_id_skips_lookup(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page())
+        invoke("bookmarks", "list", "-F", "5")
+        assert api.find("GET", "/folders") == []
+        assert api.calls[0].query["folder_id"] == "5"
+
+    def test_unknown_folder(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER]})
+        result = invoke("bookmarks", "list", "-F", "nope")
+        assert result.exit_code == 1
+        assert "Folder 'nope' not found" in result.stderr
+
+    def test_tag(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page(BOOKMARK))
+        result = invoke("bookmarks", "list", "--tag", "deep work")
         assert result.exit_code == 0
-        data = json.loads(result.stdout)
-        assert len(data) == 1
-        assert data[0]["bookmark_id"] == 100001
-        assert data[0]["tags"] == [
-            {
-                "name": "tech",
-                "id": 42,
-                "slug": "tech",
-                "time": 0.0,
-                "count": 3,
-                "hash": "",
-                "extra": {},
-            }
+        assert api.calls[0].query == {"tag": "deep work", "limit": "25", "offset": "0"}
+
+    @pytest.mark.parametrize("extra", [["-F", "archive"], ["--all"]])
+    def test_tag_conflicts(self, api: FakeAPI, extra: list[str]) -> None:
+        result = invoke("bookmarks", "list", "--tag", "x", *extra)
+        assert result.exit_code == 2
+        assert api.calls == []
+
+    def test_folder_and_all_conflict(self, api: FakeAPI) -> None:
+        assert invoke("bookmarks", "list", "-F", "archive", "--all").exit_code == 2
+
+    def test_limit_above_page_size_pages(self, api: FakeAPI) -> None:
+        many = [{**BOOKMARK, "id": i} for i in range(600)]
+        api.on("GET", "/bookmarks", page(*many[:500], total=600), page(*many[500:], total=600))
+        result = invoke("bookmarks", "list", "--limit", "550", "--json")
+        assert result.exit_code == 0
+        assert len(json.loads(result.stdout)) == 550
+        assert [c.query["offset"] for c in api.calls] == ["0", "500"]
+        assert api.calls[0].query["limit"] == "500"
+
+    def test_limit_zero_means_everything(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", page(BOOKMARK, BOOKMARK_2))
+        result = invoke("bookmarks", "list", "--limit", "0", "--json")
+        assert len(json.loads(result.stdout)) == 2
+        assert api.calls[0].query["limit"] == "500"
+
+    def test_all_folders_dedupes_and_stops_at_limit(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER, FOLDER_2]})
+
+        def by_target(call: Call) -> tuple[int, Any]:
+            q = call.query
+            if q.get("section") == "home":
+                return 200, page(BOOKMARK)
+            if q.get("section") == "archive":
+                return 200, page(BOOKMARK_2, BOOKMARK)  # 101 again: skipped
+            if q.get("folder_id") == "5":
+                return 200, page({**BOOKMARK, "id": 103})
+            return 200, page({**BOOKMARK, "id": 104})
+
+        api.on_call("GET", "/bookmarks", by_target)
+        result = invoke("bookmarks", "list", "--all", "--limit", "3", "--json")
+        assert result.exit_code == 0, result.output
+        assert [b["id"] for b in json.loads(result.stdout)] == [101, 102, 103]
+        targets = [
+            c.query.get("section") or c.query["folder_id"] for c in api.find("GET", "/bookmarks")
         ]
-        assert data[0]["extra"] == {"type": "bookmark"}
-
-    @patch("instapyper.cli.get_client")
-    def test_list_plain_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100001
-        mock_bookmark.title = "Test Article"
-        mock_bookmark.url = "https://example.com"
-        mock_bookmark.starred = False
-        mock_bookmark.progress = 0.25
-        mock_bookmark.tags = [Tag(name="tech"), Tag(name="ai")]
-        mock_client.get_bookmarks.return_value = [mock_bookmark]
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "list", "--plain"])
-        assert result.exit_code == 0
-        assert "100001\t" in result.stdout
-        assert "https://example.com" in result.stdout
-        assert "\ttech,ai" in result.stdout
+        assert targets == ["home", "archive", "5"]  # folder 6 never needed
 
 
 class TestBookmarksAdd:
-    """Tests for bookmarks add command."""
+    def test_minimal(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks", BOOKMARK)
+        result = invoke("bookmarks", "add", "https://example.com/a")
+        assert result.exit_code == 0, result.output
+        assert api.calls[0].body == {"url": "https://example.com/a"}
+        assert "ID: 101" in result.stdout
 
-    @patch("instapyper.cli.get_client")
-    def test_add_bookmark(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100003
-        mock_bookmark.title = "New Article"
-        mock_bookmark.url = "https://example.com/new"
-        mock_client.add_bookmark.return_value = mock_bookmark
-        mock_get_client.return_value = mock_client
+    def test_all_options(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER]})
+        api.on("POST", "/bookmarks", BOOKMARK)
+        result = invoke(
+            "bookmarks", "add", "https://example.com/a",
+            "--title", "T", "--description", "D", "-F", "Reading",
+            "--tags", "a, b,", "--archive", "--no-canonicalize",
+        )  # fmt: skip
+        assert result.exit_code == 0, result.output
+        assert api.find("POST", "/bookmarks")[0].body == {
+            "url": "https://example.com/a",
+            "title": "T",
+            "description": "D",
+            "folder_id": 5,
+            "archived": True,
+            "canonicalize": False,
+            "tags": [{"name": "a"}, {"name": "b"}],
+        }
 
-        result = runner.invoke(app, ["bookmarks", "add", "https://example.com/new"])
+    def test_from_stdin(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks", BOOKMARK)
+        result = invoke("bookmarks", "add", "-", input="https://example.com/a\n")
         assert result.exit_code == 0
-        assert "Added: New Article" in result.stdout
-        assert "ID: 100003" in result.stdout
+        assert api.calls[0].body["url"] == "https://example.com/a"
 
-    @patch("instapyper.cli.get_client")
-    def test_add_bookmark_with_title(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100003
-        mock_bookmark.title = "Custom Title"
-        mock_bookmark.url = "https://example.com/new"
-        mock_client.add_bookmark.return_value = mock_bookmark
-        mock_get_client.return_value = mock_client
+    def test_json(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks", BOOKMARK)
+        result = invoke("bookmarks", "add", "https://example.com/a", "--json")
+        assert json.loads(result.stdout)["id"] == 101
 
-        result = runner.invoke(
-            app, ["bookmarks", "add", "https://example.com/new", "--title", "Custom Title"]
-        )
-        assert result.exit_code == 0
-        mock_client.add_bookmark.assert_called_once()
-        call_kwargs = mock_client.add_bookmark.call_args[1]
-        assert call_kwargs["title"] == "Custom Title"
+    def test_error(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks", {"error": {"code": 400, "message": "Invalid URL"}}, status=400)
+        result = invoke("bookmarks", "add", "nope")
+        assert result.exit_code == 1
+        assert "Invalid URL" in result.stderr
 
-    @patch("instapyper.cli._resolve_folder")
-    @patch("instapyper.cli.get_client")
-    def test_add_bookmark_with_folder_name(
-        self, mock_get_client: MagicMock, mock_resolve: MagicMock
+
+class TestBookmarkActions:
+    @pytest.mark.parametrize(
+        ("command", "method", "path", "body", "done"),
+        [
+            ("archive", "POST", "/move", {"section": "archive"}, "Archived"),
+            ("unarchive", "POST", "/move", {"section": "home"}, "Unarchived"),
+            ("like", "POST", "/like", None, "Liked"),
+            ("unlike", "DELETE", "/like", None, "Unliked"),
+        ],
+    )
+    def test_bulk(
+        self, api: FakeAPI, command: str, method: str, path: str, body: Any, done: str
     ) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100003
-        mock_bookmark.title = "New Article"
-        mock_bookmark.url = "https://example.com/new"
-        mock_client.add_bookmark.return_value = mock_bookmark
-        mock_get_client.return_value = mock_client
-        mock_resolve.return_value = 5001
+        for bookmark_id in (1, 2):
+            api.on(method, f"/bookmarks/{bookmark_id}{path}", BOOKMARK)
+        result = invoke("bookmarks", command, "1", "2")
+        assert result.exit_code == 0, result.output
+        assert [(c.method, c.path, c.body) for c in api.calls] == [
+            (method, f"/bookmarks/1{path}", body),
+            (method, f"/bookmarks/2{path}", body),
+        ]
+        assert f"{done} 2/2: 2" in result.stdout
 
-        result = runner.invoke(app, ["bookmarks", "add", "https://example.com/new", "-F", "Tech"])
-        assert result.exit_code == 0
-        mock_resolve.assert_called_once_with(mock_client, "Tech")
-
-    @patch("instapyper.cli.get_client")
-    def test_add_bookmark_json_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_bookmark = MagicMock()
-        mock_bookmark.bookmark_id = 100003
-        mock_bookmark.title = "New Article"
-        mock_bookmark.url = "https://example.com/new"
-        mock_client.add_bookmark.return_value = mock_bookmark
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "add", "https://example.com/new", "--json"])
-        assert result.exit_code == 0
-        data = json.loads(result.stdout)
-        assert data["bookmark_id"] == 100003
-
-
-class TestBookmarksDelete:
-    """Tests for bookmarks delete command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_delete_with_force(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "delete", "100001", "--force"])
-        assert result.exit_code == 0
-        assert "Deleted bookmark 100001" in result.stdout
-        mock_client.delete_bookmark.assert_called_once_with(100001)
-
-    @patch("instapyper.cli.get_client")
-    def test_delete_multiple(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(
-            app, ["bookmarks", "delete", "100001", "100002", "100003", "--force"]
+    def test_bulk_stops_at_first_error(self, api: FakeAPI) -> None:
+        api.on(
+            "POST",
+            "/bookmarks/1/like",
+            {"error": {"code": 400, "message": "Bookmark not found"}},
+            status=400,
         )
-        assert result.exit_code == 0
-        assert "Deleted 1/3" in result.stdout
-        assert "Deleted 2/3" in result.stdout
-        assert "Deleted 3/3" in result.stdout
-
-    def test_delete_dry_run(self) -> None:
-        result = runner.invoke(app, ["bookmarks", "delete", "100001", "--dry-run"])
-        assert result.exit_code == 0
-        assert "Dry run" in result.stdout
-        assert "100001" in result.stdout
-
-    def test_delete_cancelled(self) -> None:
-        result = runner.invoke(app, ["bookmarks", "delete", "100001"], input="n\n")
-        assert result.exit_code == 0
-        assert "Cancelled" in result.stdout
-
-
-class TestBookmarksArchive:
-    """Tests for bookmarks archive command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_archive_single(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "archive", "100001"])
-        assert result.exit_code == 0
-        assert "Archived bookmark 100001" in result.stdout
-        mock_client.archive_bookmark.assert_called_once_with(100001)
-
-    @patch("instapyper.cli.get_client")
-    def test_archive_multiple(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "archive", "100001", "100002"])
-        assert result.exit_code == 0
-        assert "Archived 1/2" in result.stdout
-        assert "Archived 2/2" in result.stdout
-
-
-class TestBookmarksStar:
-    """Tests for bookmarks star command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_star_single(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "star", "100001"])
-        assert result.exit_code == 0
-        assert "Starred bookmark 100001" in result.stdout
-        assert "★" in result.stdout
-        mock_client.star_bookmark.assert_called_once_with(100001)
-
-
-class TestBookmarksUnarchive:
-    """Tests for bookmarks unarchive command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_unarchive_single(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "unarchive", "100001"])
-        assert result.exit_code == 0
-        assert "Unarchived bookmark 100001" in result.stdout
-        mock_client.unarchive_bookmark.assert_called_once_with(100001)
-
-    @patch("instapyper.cli.get_client")
-    def test_unarchive_multiple(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "unarchive", "100001", "100002"])
-        assert result.exit_code == 0
-        assert "Unarchived 1/2" in result.stdout
-        assert "Unarchived 2/2" in result.stdout
-
-
-class TestBookmarksMove:
-    """Tests for bookmarks move command."""
-
-    @patch("instapyper.cli._resolve_folder")
-    @patch("instapyper.cli.get_client")
-    def test_move_single(self, mock_get_client: MagicMock, mock_resolve: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-        mock_resolve.return_value = 5001
-
-        result = runner.invoke(app, ["bookmarks", "move", "100001", "-F", "5001"])
-        assert result.exit_code == 0
-        assert "Moved bookmark 100001" in result.stdout
-        mock_client.move_bookmark.assert_called_once_with(100001, 5001)
-
-    @patch("instapyper.cli._resolve_folder")
-    @patch("instapyper.cli.get_client")
-    def test_move_by_folder_name(self, mock_get_client: MagicMock, mock_resolve: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-        mock_resolve.return_value = 5001
-
-        result = runner.invoke(app, ["bookmarks", "move", "100001", "-F", "Tech"])
-        assert result.exit_code == 0
-        mock_resolve.assert_called_once_with(mock_client, "Tech")
-
-    @patch("instapyper.cli._resolve_folder")
-    @patch("instapyper.cli.get_client")
-    def test_move_multiple(self, mock_get_client: MagicMock, mock_resolve: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-        mock_resolve.return_value = 5001
-
-        result = runner.invoke(app, ["bookmarks", "move", "100001", "100002", "-F", "5001"])
-        assert result.exit_code == 0
-        assert "Moved 1/2" in result.stdout
-        assert "Moved 2/2" in result.stdout
-
-
-class TestFoldersList:
-    """Tests for folders list command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_list_empty(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_folders.return_value = []
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "list"])
-        assert result.exit_code == 0
-        assert "No folders found" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_list_with_folders(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5001
-        mock_folder.title = "Tech"
-        mock_folder.slug = "tech"
-        mock_folder.position = 0
-        mock_folder.count = 42
-        mock_folder.public = True
-        mock_client.get_folders.return_value = [mock_folder]
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "list"])
-        assert result.exit_code == 0
-        assert "5001" in result.stdout
-        assert "Tech" in result.stdout
-        assert "42" in result.stdout
-        assert "✓" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_list_json_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5001
-        mock_folder.title = "Tech"
-        mock_folder.slug = "tech"
-        mock_folder.position = 0
-        mock_folder.count = 42
-        mock_folder.public = False
-        mock_folder.extra = {"type": "folder"}
-        mock_client.get_folders.return_value = [mock_folder]
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "list", "--json"])
-        assert result.exit_code == 0
-        data = json.loads(result.stdout)
-        assert len(data) == 1
-        assert data[0]["folder_id"] == 5001
-        assert data[0]["count"] == 42
-        assert data[0]["public"] is False
-        assert data[0]["extra"] == {"type": "folder"}
-
-    @patch("instapyper.cli.get_client")
-    def test_list_plain_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5001
-        mock_folder.title = "Tech"
-        mock_folder.slug = "tech"
-        mock_folder.position = 0
-        mock_folder.count = 42
-        mock_folder.public = True
-        mock_client.get_folders.return_value = [mock_folder]
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "list", "--plain"])
-        assert result.exit_code == 0
-        assert "5001\tTech\ttech\t0\t42\t1" in result.stdout
-
-
-class TestFoldersCreate:
-    """Tests for folders create command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_create_folder(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5003
-        mock_folder.title = "New Folder"
-        mock_client.create_folder.return_value = mock_folder
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "create", "New Folder"])
-        assert result.exit_code == 0
-        assert "Created folder: New Folder" in result.stdout
-        assert "ID: 5003" in result.stdout
-
-
-class TestFoldersDelete:
-    """Tests for folders delete command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_delete_with_force(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["folders", "delete", "5001", "--force"])
-        assert result.exit_code == 0
-        assert "Deleted folder 5001" in result.stdout
-        mock_client.delete_folder.assert_called_once_with(5001)
-
-    def test_delete_dry_run(self) -> None:
-        result = runner.invoke(app, ["folders", "delete", "5001", "--dry-run"])
-        assert result.exit_code == 0
-        assert "Dry run" in result.stdout
-        assert "5001" in result.stdout
-
-
-class TestResolveFolderHelper:
-    """Tests for _resolve_folder helper function."""
-
-    @patch("instapyper.cli.err_console")
-    def test_resolve_numeric_id(self, mock_console: MagicMock) -> None:
-        from instapyper.cli import _resolve_folder
-
-        mock_client = MagicMock()
-        result = _resolve_folder(mock_client, "5001")
-        assert result == 5001
-        mock_client.get_folders.assert_not_called()
-
-    @patch("instapyper.cli.err_console")
-    def test_resolve_by_name(self, mock_console: MagicMock) -> None:
-        from instapyper.cli import _resolve_folder
-
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5001
-        mock_folder.title = "Tech"
-        mock_folder.slug = "tech"
-        mock_client.get_folders.return_value = [mock_folder]
-
-        result = _resolve_folder(mock_client, "Tech")
-        assert result == 5001
-
-    @patch("instapyper.cli.err_console")
-    def test_resolve_by_slug(self, mock_console: MagicMock) -> None:
-        from instapyper.cli import _resolve_folder
-
-        mock_client = MagicMock()
-        mock_folder = MagicMock()
-        mock_folder.folder_id = 5001
-        mock_folder.title = "Tech Articles"
-        mock_folder.slug = "tech"
-        mock_client.get_folders.return_value = [mock_folder]
-
-        result = _resolve_folder(mock_client, "tech")
-        assert result == 5001
-
-    @patch("instapyper.cli.err_console")
-    def test_resolve_not_found(self, mock_console: MagicMock) -> None:
-        from click.exceptions import Exit
-
-        from instapyper.cli import _resolve_folder
-
-        mock_client = MagicMock()
-        mock_client.get_folders.return_value = []
-
-        with pytest.raises(Exit):
-            _resolve_folder(mock_client, "NonExistent")
-
-
-class TestHighlightsList:
-    """Tests for highlights list command."""
-
-    def _mock_client_with_highlight(self, highlight: MagicMock | None) -> MagicMock:
-        mock_client = MagicMock()
-        mock_client.get_highlights.return_value = [highlight] if highlight else []
-        return mock_client
-
-    def _mock_highlight(self) -> MagicMock:
-        mock_highlight = MagicMock()
-        mock_highlight.highlight_id = 7001
-        mock_highlight.text = "Important quote"
-        mock_highlight.position = 3
-        mock_highlight.note = "my note"
-        mock_highlight.extra = {"type": "highlight"}
-        return mock_highlight
-
-    @patch("instapyper.cli.get_client")
-    def test_list_empty(self, mock_get_client: MagicMock) -> None:
-        mock_get_client.return_value = self._mock_client_with_highlight(None)
-
-        result = runner.invoke(app, ["highlights", "list", "100001"])
-        assert result.exit_code == 0
-        assert "No highlights found" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_list_with_highlights(self, mock_get_client: MagicMock) -> None:
-        mock_get_client.return_value = self._mock_client_with_highlight(self._mock_highlight())
-
-        result = runner.invoke(app, ["highlights", "list", "100001"])
-        assert result.exit_code == 0
-        assert "7001" in result.stdout
-        assert "Important quote" in result.stdout
-        assert "my note" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_list_json_output(self, mock_get_client: MagicMock) -> None:
-        mock_get_client.return_value = self._mock_client_with_highlight(self._mock_highlight())
-
-        result = runner.invoke(app, ["highlights", "list", "100001", "--json"])
-        assert result.exit_code == 0
-        data = json.loads(result.stdout)
-        assert len(data) == 1
-        assert data[0]["highlight_id"] == 7001
-        assert data[0]["note"] == "my note"
-        assert data[0]["extra"] == {"type": "highlight"}
-
-    @patch("instapyper.cli.get_client")
-    def test_list_plain_output(self, mock_get_client: MagicMock) -> None:
-        highlight = self._mock_highlight()
-        highlight.note = "line one\nline two"
-        mock_get_client.return_value = self._mock_client_with_highlight(highlight)
-
-        result = runner.invoke(app, ["highlights", "list", "100001", "--plain"])
-        assert result.exit_code == 0
-        assert "7001\tImportant quote\t3\tline one line two" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_list_fetches_directly_by_id(self, mock_get_client: MagicMock) -> None:
-        mock_client = self._mock_client_with_highlight(self._mock_highlight())
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["highlights", "list", "100001"])
-        assert result.exit_code == 0
-        mock_client.get_highlights.assert_called_once_with(100001)
-        mock_client.get_bookmarks.assert_not_called()
-
-    @patch("instapyper.cli.get_client")
-    def test_list_api_error(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_highlights.side_effect = InstapaperError(
-            "Invalid or missing bookmark_id", code=1241
-        )
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["highlights", "list", "100001"])
+        result = invoke("bookmarks", "like", "1", "2")
         assert result.exit_code == 1
-        output = result.stdout + (result.stderr or "")
-        assert "Invalid or missing bookmark_id" in output
+        assert "Bookmark not found" in result.stderr
+        assert len(api.calls) == 1
 
-    def test_list_folder_flag_removed(self) -> None:
-        result = runner.invoke(app, ["highlights", "list", "100001", "--folder", "starred"])
-        assert result.exit_code == 2
+    @pytest.mark.parametrize(("old", "method"), [("star", "POST"), ("unstar", "DELETE")])
+    def test_star_aliases(self, api: FakeAPI, old: str, method: str) -> None:
+        api.on(method, "/bookmarks/1/like", BOOKMARK)
+        result = invoke("bookmarks", old, "1")
+        assert result.exit_code == 0, result.output
+        assert api.calls[0].method == method
+        assert "is now" in result.stderr
 
-
-class TestHighlightsCreate:
-    """Tests for highlights create command."""
-
-    def _mock_client_with_created(self) -> MagicMock:
-        mock_client = MagicMock()
-        mock_highlight = MagicMock()
-        mock_highlight.highlight_id = 7001
-        mock_highlight.text = "Important quote"
-        mock_highlight.position = 0
-        mock_client.create_highlight.return_value = mock_highlight
-        return mock_client
-
-    @patch("instapyper.cli.get_client")
-    def test_create(self, mock_get_client: MagicMock) -> None:
-        mock_client = self._mock_client_with_created()
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["highlights", "create", "100001", "Important quote"])
+    def test_delete(self, api: FakeAPI) -> None:
+        api.on("DELETE", "/bookmarks/1")
+        result = invoke("bookmarks", "delete", "1", "--force")
         assert result.exit_code == 0
-        mock_client.create_highlight.assert_called_once_with(100001, "Important quote", 0)
-        assert "7001" in result.stdout
+        assert "Deleted bookmark 1" in result.stdout
 
-    @patch("instapyper.cli.get_client")
-    def test_create_with_position_json(self, mock_get_client: MagicMock) -> None:
-        mock_client = self._mock_client_with_created()
-        mock_client.create_highlight.return_value.position = 100
-        mock_get_client.return_value = mock_client
+    def test_delete_dry_run_and_no_input(self, api: FakeAPI) -> None:
+        assert "Would delete" in invoke("bookmarks", "delete", "1", "--dry-run").stdout
+        assert invoke("--no-input", "bookmarks", "delete", "1").exit_code == 1
+        assert api.calls == []
 
-        result = runner.invoke(
-            app, ["highlights", "create", "100001", "Important quote", "-p", "100", "--json"]
-        )
+    def test_move_by_name(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER]})
+        api.on("POST", "/bookmarks/1/move", BOOKMARK)
+        result = invoke("bookmarks", "move", "1", "-F", "reading")
+        assert result.exit_code == 0, result.output
+        assert api.find("POST", "/bookmarks/1/move")[0].body == {"section": "5"}
+
+    def test_progress(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks/1", BOOKMARK)
+        result = invoke("bookmarks", "progress", "1", "0.5")
         assert result.exit_code == 0
-        mock_client.create_highlight.assert_called_once_with(100001, "Important quote", 100)
-        data = json.loads(result.stdout)
-        assert data["highlight_id"] == 7001
-        assert data["position"] == 100
+        assert api.calls[0].body["progress"]["percentage"] == 0.5
+        assert isinstance(api.calls[0].body["progress"]["timestamp"], int)
 
-    @patch("instapyper.cli.get_client")
-    def test_create_api_error(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.create_highlight.side_effect = InstapaperError(
-            "Invalid or missing bookmark_id", code=1241
+    def test_progress_out_of_range(self, api: FakeAPI) -> None:
+        assert invoke("bookmarks", "progress", "1", "1.5").exit_code == 2
+        assert api.calls == []
+
+    def test_edit(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks/1", BOOKMARK)
+        result = invoke("bookmarks", "edit", "1", "--title", "New", "--description", "D")
+        assert result.exit_code == 0
+        assert api.calls[0].body == {"title": "New", "description": "D"}
+
+    def test_edit_needs_a_change(self, api: FakeAPI) -> None:
+        assert invoke("bookmarks", "edit", "1").exit_code == 2
+
+
+class TestBookmarksTag:
+    def test_add_and_remove_by_name(self, api: FakeAPI) -> None:
+        api.on("GET", "/tags", {"tags": [TAG, TAG_2]})
+        api.on(
+            "POST",
+            "/bookmarks/1/tags",
+            {"tags": [TAG], "created_tags": [{"id": 9, "name": "new", "slug": "new", "count": 1}]},
         )
-        mock_get_client.return_value = mock_client
+        result = invoke("bookmarks", "tag", "1", "--add", "new,python", "--remove", "INBOX")
+        assert result.exit_code == 0, result.output
+        assert api.find("POST", "/bookmarks/1/tags")[0].body == {
+            "add_tags": [{"name": "new"}, {"name": "python"}],
+            "remove_tags": [{"id": 8}],
+        }
+        assert "Created tags: new" in result.stdout
+        assert "Tags on 1: Python" in result.stdout
 
-        result = runner.invoke(app, ["highlights", "create", "100001", "text"])
+    def test_remove_by_id(self, api: FakeAPI) -> None:
+        api.on("GET", "/tags", {"tags": [TAG, TAG_2]})
+        api.on("POST", "/bookmarks/1/tags", {"tags": [], "created_tags": []})
+        invoke("bookmarks", "tag", "1", "--remove", "7")
+        assert api.find("POST", "/bookmarks/1/tags")[0].body == {"remove_tags": [{"id": 7}]}
+
+    def test_add_only_skips_tag_lookup(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks/1/tags", {"tags": [TAG], "created_tags": []})
+        invoke("bookmarks", "tag", "1", "--add", "x")
+        assert api.find("GET", "/tags") == []
+
+    def test_unknown_tag(self, api: FakeAPI) -> None:
+        api.on("GET", "/tags", {"tags": [TAG]})
+        result = invoke("bookmarks", "tag", "1", "--remove", "ghost")
         assert result.exit_code == 1
-        output = result.stdout + (result.stderr or "")
-        assert "Invalid or missing bookmark_id" in output
+        assert "Tag 'ghost' not found" in result.stderr
+        assert api.find("POST", "/bookmarks/1/tags") == []
+
+    def test_needs_a_change(self, api: FakeAPI) -> None:
+        assert invoke("bookmarks", "tag", "1").exit_code == 2
 
 
 class TestBookmarksText:
-    """Tests for bookmarks text command."""
-
-    @patch("instapyper.cli.get_client")
-    def test_text_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_bookmark_text.return_value = "<p>Hello <b>world</b></p>"
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "text", "100001"])
+    def test_text(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks/1/parse", PARSED)
+        result = invoke("bookmarks", "text", "1")
         assert result.exit_code == 0
-        mock_client.get_bookmark_text.assert_called_once_with(100001)
-        assert "Hello world" in result.stdout
-        assert "<p>" not in result.stdout
+        assert result.stdout == "Hi\n"
+        assert api.calls[0].query == {}
 
-    @patch("instapyper.cli.get_client")
-    def test_html_output(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_bookmark_text.return_value = "<p>Hello <b>world</b></p>"
-        mock_get_client.return_value = mock_client
-
-        result = runner.invoke(app, ["bookmarks", "text", "100001", "--html"])
-        assert result.exit_code == 0
-        assert "<p>Hello <b>world</b></p>" in result.stdout
-
-    @patch("instapyper.cli.get_client")
-    def test_text_api_error(self, mock_get_client: MagicMock) -> None:
-        mock_client = MagicMock()
-        mock_client.get_bookmark_text.side_effect = InstapaperError(
-            "Invalid or missing bookmark_id", code=1241
+    def test_html_keeps_brackets(self, api: FakeAPI) -> None:
+        body = '<p>[bold]not markup[/bold] <a href="x">link</a></p>'
+        api.on(
+            "GET", "/bookmarks/1/parse", {**PARSED, "content": {**PARSED["content"], "body": body}}
         )
-        mock_get_client.return_value = mock_client
+        result = invoke("bookmarks", "text", "1", "--html")
+        assert result.stdout == body + "\n"
 
-        result = runner.invoke(app, ["bookmarks", "text", "100001"])
+    def test_instaparser_key_from_env(self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("INSTAPAPER_INSTAPARSER_KEY", "ipk")
+        api.on("GET", "/bookmarks/1/parse", PARSED)
+        invoke("bookmarks", "text", "1")
+        assert api.calls[0].query == {"instaparser_api_key": "ipk"}
+
+    @pytest.mark.parametrize(("status", "hint"), [(402, "quota"), (403, "Instaparser key")])
+    def test_parse_errors(self, api: FakeAPI, status: int, hint: str) -> None:
+        api.on(
+            "GET", "/bookmarks/1/parse", {"error": {"code": status, "message": "no"}}, status=status
+        )
+        result = invoke("bookmarks", "text", "1")
         assert result.exit_code == 1
-        output = result.stdout + (result.stderr or "")
-        assert "Invalid or missing bookmark_id" in output
+        assert hint in result.stderr
+
+    def test_no_body(self, api: FakeAPI) -> None:
+        api.on(
+            "GET", "/bookmarks/1/parse", {**PARSED, "content": {**PARSED["content"], "body": None}}
+        )
+        result = invoke("bookmarks", "text", "1")
+        assert result.exit_code == 1
+        assert "No text available" in result.stderr
 
 
-class TestGlobalFlags:
-    """Tests for global flags."""
+class TestBookmarksSync:
+    def test_json(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", {"bookmarks": [BOOKMARK], "total": 2, "deleted_ids": [55]})
+        result = invoke("bookmarks", "sync", "--since", "1700000000", "--json")
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["since"] == 1700000000
+        assert [b["id"] for b in data["bookmarks"]] == [101]
+        assert data["deleted_ids"] == [55]
+        assert isinstance(data["synced_at"], int)
+        assert api.calls[0].query == {"since": "1700000000", "limit": "500", "offset": "0"}
 
-    def test_no_color_flag(self) -> None:
-        result = runner.invoke(app, ["--no-color", "--help"])
+    def test_iso_date_utc(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", {"bookmarks": [], "total": 0, "deleted_ids": []})
+        invoke("bookmarks", "sync", "--since", "2023-11-14T22:13:20Z", "--json")
+        assert api.calls[0].query["since"] == "1700000000"
+
+    def test_plain(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks", {"bookmarks": [BOOKMARK], "total": 2, "deleted_ids": [55]})
+        result = invoke("bookmarks", "sync", "--since", "1700000000", "--plain")
+        assert result.stdout == "changed\t101\tA\thttps://example.com/a\ndeleted\t55\n"
+
+    @pytest.mark.parametrize("since", ["yesterday", "0"])
+    def test_bad_since(self, api: FakeAPI, since: str) -> None:
+        assert invoke("bookmarks", "sync", "--since", since).exit_code == 2
+        assert api.calls == []
+
+
+class TestFolders:
+    def test_list_json_and_plain(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [FOLDER, FOLDER_2]})
+        data = json.loads(invoke("folders", "list", "--json").stdout)
+        assert [f["id"] for f in data] == [5, 6]
+        plain = invoke("folders", "list", "--plain").stdout
+        assert plain.splitlines()[0] == "5\tReading\treading\t1\t2\t0"
+
+    def test_create(self, api: FakeAPI) -> None:
+        api.on("POST", "/folders", FOLDER)
+        result = invoke("folders", "create", "Reading")
         assert result.exit_code == 0
+        assert api.calls[0].body == {"title": "Reading"}
+        assert "ID: 5" in result.stdout
 
-    def test_quiet_flag(self) -> None:
-        result = runner.invoke(app, ["--quiet", "--help"])
+    def test_delete(self, api: FakeAPI) -> None:
+        api.on("DELETE", "/folders/5")
+        assert invoke("folders", "delete", "5", "--force").exit_code == 0
+        assert api.calls[0].path == "/folders/5"
+
+    def test_order(self, api: FakeAPI) -> None:
+        api.on("POST", "/folders/reorder", {"folders": [FOLDER_2, FOLDER]})
+        result = invoke("folders", "order", "6:1, 5:2")
+        assert result.exit_code == 0, result.output
+        assert api.calls[0].body == {
+            "order": [{"folder_id": 6, "position": 1}, {"folder_id": 5, "position": 2}]
+        }
+        assert "Tech Stuff (6)" in result.stdout
+
+    @pytest.mark.parametrize("order", ["5:0", "5", "a:b", ","])
+    def test_order_invalid(self, api: FakeAPI, order: str) -> None:
+        assert invoke("folders", "order", order).exit_code == 2
+        assert api.calls == []
+
+
+class TestTags:
+    def test_list(self, api: FakeAPI) -> None:
+        api.on("GET", "/tags", {"tags": [TAG, TAG_2]})
+        data = json.loads(invoke("tags", "list", "--json").stdout)
+        assert data == [TAG, TAG_2]
+        assert invoke("tags", "list", "--plain").stdout.splitlines()[1] == "8\tinbox\tinbox\t1"
+
+    def test_create(self, api: FakeAPI) -> None:
+        api.on("POST", "/tags", TAG)
+        result = invoke("tags", "create", "Python")
         assert result.exit_code == 0
+        assert api.calls[0].body == {"name": "Python"}
 
-    def test_debug_flag(self) -> None:
-        result = runner.invoke(app, ["--debug", "--help"])
+    def test_rename_by_name(self, api: FakeAPI) -> None:
+        api.on("GET", "/tags", {"tags": [TAG, TAG_2]})
+        api.on("POST", "/tags/8", {**TAG_2, "name": "later"})
+        result = invoke("tags", "rename", "inbox", "later")
+        assert result.exit_code == 0, result.output
+        assert api.find("POST", "/tags/8")[0].body == {"name": "later"}
+        assert "Renamed tag 8 to later" in result.stdout
+
+
+class TestHighlights:
+    def test_list(self, api: FakeAPI) -> None:
+        api.on("GET", "/bookmarks/101/highlights", {"highlights": [HIGHLIGHT]})
+        result = invoke("highlights", "list", "101", "--plain")
+        assert result.stdout == "9\tquote\t0\t\n"
+        data = json.loads(invoke("highlights", "list", "101", "--json").stdout)
+        assert data[0]["id"] == 9
+        assert data[0]["note"] is None
+
+    def test_create_with_note(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks/101/highlights", HIGHLIGHT)
+        result = invoke("highlights", "create", "101", "quote", "--note", "why", "-p", "2")
+        assert result.exit_code == 0, result.output
+        assert api.calls[0].body == {"text": "quote", "position": 2, "note": "why"}
+
+    def test_create_empty_text(self, api: FakeAPI) -> None:
+        assert invoke("highlights", "create", "101", "  ").exit_code == 2
+        assert api.calls == []
+
+    def test_delete(self, api: FakeAPI) -> None:
+        api.on("DELETE", "/highlights/9")
+        result = invoke("highlights", "delete", "101", "9", "--force")
         assert result.exit_code == 0
-
-
-class TestCompletion:
-    """Tests for completion command."""
-
-    def test_completion_invalid_shell(self) -> None:
-        result = runner.invoke(app, ["completion", "invalid"])
-        assert result.exit_code == 2
-        assert "Unknown shell" in result.stderr
+        assert api.calls[0].path == "/highlights/9"
