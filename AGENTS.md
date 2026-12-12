@@ -42,7 +42,13 @@ difference and isn't compared.
   highlights exist and match the SDK's models.
 - Highlights carry an undocumented `drawable` field. The SDK's model drops it.
 - Errors are real HTTP statuses with `{"error": {"code", "message"}}`.
-- Not yet verified live: whether `?tag=` filters by tag name or slug.
+- Write paths verified by a live smoke test (2026-12-12), through both the CLI and the async
+  client: save, like, tags, update, folders, move, archive, parse, highlights, delete, sync.
+- A tag's slug is just its lowercased name, spaces kept (`Instapyper Smoke` → `instapyper smoke`).
+  `?tag=` matched both, so whether it takes the name or the slug is still open.
+- `created_tags` also lists an existing tag that `update_tags` attaches by name.
+- Acting on a deleted bookmark returns 400 (`BadRequestError`), not 404.
+- There is no endpoint to delete a tag.
 
 ## Testing
 
