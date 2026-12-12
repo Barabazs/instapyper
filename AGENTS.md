@@ -1,6 +1,7 @@
 # instapyper
 
-Python wrapper for the Instapaper Full API (sync + async clients + Typer CLI). Published to PyPI.
+Async client and Typer CLI for the Instapaper API v2, built on Instapaper's official sync SDK
+(`instapaper-api`, imported as `instapaper`). Published to PyPI.
 
 ## Commands
 
@@ -13,29 +14,42 @@ uv run ty check .                  # type checker is astral ty, not mypy
 
 ## Architecture
 
-- `instapyper/client.py` — sync client (`requests-oauthlib`)
-- `instapyper/async_client.py` — async client (`httpx` + `authlib`) **plus** the async model twins (`AsyncBookmark`, `AsyncFolder`, `AsyncHighlight`)
-- `instapyper/models.py` — sync dataclass models; lazy `html`/`text` properties call `_get_bookmark_text`, which returns `""` on failure by contract
-- `instapyper/cli.py` — Typer CLI (`instapyper` entry point); credentials resolve env vars → config file → keyring
+- `instapyper/__init__.py`: re-exports the SDK's sync client, models and errors, so users
+  import everything from `instapyper`. `__version__` must stay above the imports (circular import).
+- `instapyper/async_client.py`: `AsyncInstapaper` on `httpx`. A mirror of the SDK's sync client:
+  same resources, method names, signatures, models and errors. It reimplements the SDK's small
+  private helpers rather than importing private SDK names.
+- `instapyper/cli.py`: Typer CLI (`instapyper` entry point) on the SDK's sync client. The token
+  resolves `INSTAPAPER_ACCESS_TOKEN` → config `access_token` → config `oauth_token` (a v1 login)
+  → keyring. The config file is written 0600.
+- `instapyper/xauth.py`: username/password → token bridge, with a stdlib OAuth 1.0a signer.
+  Delete it (and `login --password`) in the first release after xAuth shuts off on 2027-09-30.
+- `instapyper/text.py`: `html_to_text`.
 
-## Sync/async duplication is deliberate
+## The async client must track the SDK
 
-Model parsing and method logic are intentionally duplicated between `models.py` and
-`async_client.py`. Any change to one side must be mirrored on the other —
-`tests/test_model_parity.py` runs identical payloads through both and fails on drift.
+`tests/test_sdk_parity.py` runs every case through the SDK (recording `Transport`) and the async
+client (`pytest-httpx`) and compares requests, results and errors. It also compares public
+method names and signatures per resource. When the SDK adds a method, that test fails until
+`async_client.py` gets the same method and a parity case. User-Agent is the one intended
+difference and isn't compared.
 
-## Instapaper API quirks (verified against live API 2026-07-27)
+## Instapaper API v2 quirks (verified against the live API 2026-12-12)
 
-- Bookmark booleans are strings (`"0"`/`"1"`); folder booleans are ints; tags arrive as
-  rich dicts (sometimes plain strings); fields may be `null` instead of omitted.
-- Most errors arrive inside HTTP 200 bodies as `{"type": "error", "error_code": …}` items;
-  1040 = rate limit, 1041 = auth.
-- `bookmarks/get_text` returns raw HTML, not JSON. All endpoints are POST.
+- Base `https://www.instapaper.com/api/2`, `Authorization: Bearer <token>`. A v1 `oauth_token`
+  works as the bearer token on its own.
+- The published `openapi.json` documents only `/bookmarks*`. `/me`, `/folders`, `/tags` and
+  highlights exist and match the SDK's models.
+- Highlights carry an undocumented `drawable` field. The SDK's model drops it.
+- Errors are real HTTP statuses with `{"error": {"code", "message"}}`.
+- Not yet verified live: whether `?tag=` filters by tag name or slug.
 
 ## Testing
 
-Sync mocks use `responses`; async uses `pytest-httpx`. `asyncio_mode = "auto"` — no
-`@pytest.mark.asyncio` needed.
+Async and xAuth use `pytest-httpx`. CLI tests drive the SDK's real client through a `FakeAPI`
+`Transport` and isolate config (`XDG_CONFIG_HOME`), env vars and keyring per test. Shared
+payloads live in `tests/payloads.py`. `asyncio_mode = "auto"`, so `@pytest.mark.asyncio` isn't
+needed.
 
 ## Releasing
 
@@ -43,3 +57,4 @@ Sync mocks use `responses`; async uses `pytest-httpx`. `asyncio_mode = "auto"` �
 - Stays on 0.0.x; breaking changes ship as patch bumps (`feat!` → patch).
 - Publishing: bump version → tag + publish a GitHub release → workflow builds and publishes
   to PyPI via OIDC trusted publishing. `uv lock --check` runs first, so keep the lockfile fresh.
+- `exclude-newer = "1 week"`: a new SDK release can't be locked until it is 7 days old.
