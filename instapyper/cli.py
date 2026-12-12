@@ -115,15 +115,15 @@ app.add_typer(tags_app, name="tags")
 
 @app.command(
     "completion",
-    help="""Generate shell completion script.
+    help="""Print a shell completion script.
 
-Prints a shell completion script to stdout. Redirect to a file or eval directly.
+Prints the script to stdout, ready to append to your shell's startup file.
 
 Examples:
-  # Bash (add to ~/.bashrc)
+  # Bash
   instapyper completion bash >> ~/.bashrc
 
-  # Zsh (add to ~/.zshrc)
+  # Zsh (append after the line that runs compinit)
   instapyper completion zsh >> ~/.zshrc
 
   # Fish
@@ -131,6 +131,8 @@ Examples:
 
   # PowerShell
   instapyper completion powershell >> $PROFILE
+
+Or let instapyper install it for the shell you're in: instapyper --install-completion
 """,
 )
 def completion(
@@ -139,40 +141,27 @@ def completion(
         typer.Argument(help="Shell type: bash, zsh, fish, or powershell"),
     ],
 ) -> None:
-    """Generate shell completion script."""
-    import subprocess
+    """Print a shell completion script."""
+    from typer.completion import get_completion_script
 
-    shell_lower = shell.lower()
+    shell_name = shell.lower()
+    if shell_name == "pwsh":
+        shell_name = "powershell"
     valid_shells = ["bash", "zsh", "fish", "powershell"]
-
-    if shell_lower not in valid_shells:
+    if shell_name not in valid_shells:
         error_with_hint(
             f"Unknown shell: {shell}",
             f"Supported shells: {', '.join(valid_shells)}",
         )
         raise typer.Exit(2) from None
 
-    # Use typer's built-in completion generation
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "typer", "instapyper.cli", "utils", "complete", shell_lower],
-            capture_output=True,
-            text=True,
-            check=True,
+    # The same script `--show-completion` prints. The script calls back into `instapyper` with
+    # this variable set, and Typer answers with the matching commands and options.
+    print(
+        get_completion_script(
+            prog_name="instapyper", complete_var="_INSTAPYPER_COMPLETE", shell=shell_name
         )
-        print(result.stdout)
-    except subprocess.CalledProcessError:
-        # Fallback: provide manual instructions
-        console.print(f"[yellow]Could not auto-generate completion for {escape(shell)}.[/yellow]")
-        console.print("\nTo enable completion, run:")
-        if shell_lower == "bash":
-            console.print('  eval "$(instapyper --install-completion bash)"')
-        elif shell_lower == "zsh":
-            console.print('  eval "$(instapyper --install-completion zsh)"')
-        elif shell_lower == "fish":
-            console.print("  instapyper --install-completion fish")
-        elif shell_lower == "powershell":
-            console.print("  instapyper --install-completion powershell")
+    )
 
 
 console = make_console()

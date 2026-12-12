@@ -199,6 +199,43 @@ class TestVersionAndHelp:
         result = invoke("completion", "invalid")
         assert result.exit_code == 2
         assert "Unknown shell" in result.stderr
+        assert result.stdout == ""  # nothing that `>> ~/.bashrc` would append
+
+    @pytest.mark.parametrize(
+        ("shell", "marker"),
+        [
+            ("bash", "complete -o default -F _instapyper_completion instapyper"),
+            ("zsh", "compdef _instapyper_completion instapyper"),
+            ("fish", "complete --command instapyper"),
+            ("powershell", "Register-ArgumentCompleter -Native -CommandName instapyper"),
+            ("pwsh", "Register-ArgumentCompleter -Native -CommandName instapyper"),
+            ("Bash", "complete -o default -F _instapyper_completion instapyper"),
+        ],
+    )
+    def test_completion_script(self, shell: str, marker: str) -> None:
+        result = invoke("completion", shell)
+        assert result.exit_code == 0, result.output
+        assert marker in result.stdout
+        assert "_INSTAPYPER_COMPLETE=complete_" in result.stdout or (
+            "$Env:_INSTAPYPER_COMPLETE" in result.stdout
+        )
+        assert "Could not" not in result.output
+
+    def test_completion_script_drives_the_cli(self) -> None:
+        """The variable the script sets is the one the CLI answers completions on."""
+        script = invoke("completion", "bash").stdout
+        assert "_INSTAPYPER_COMPLETE=complete_bash" in script
+        result = runner.invoke(
+            app,
+            [],
+            prog_name="instapyper",
+            env={
+                "_INSTAPYPER_COMPLETE": "complete_bash",
+                "COMP_WORDS": "instapyper bookmarks up",
+                "COMP_CWORD": "2",
+            },
+        )
+        assert result.stdout.split() == ["upload"]
 
     @pytest.mark.parametrize("flag", ["--no-color", "--quiet", "--debug"])
     def test_global_flags(self, flag: str) -> None:
