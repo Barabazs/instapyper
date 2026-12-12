@@ -389,11 +389,21 @@ wheels = [
 ]
 
 [[package]]
+name = "instapaper-api"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/73/00/0e3f52eb61d5541ee31ea23eaa420ee18479d1f936532391953ec4b813ab/instapaper_api-1.0.0.tar.gz", hash = "sha256:34103b4684f64594eecfae44600079cf72e27bde5605a46ada660013f8915297", size = 15415, upload-time = "2026-09-29T14:20:25.97Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/75/f2/8e35bcd7e7be59c04849f4b339e2d2dcdcbc13bdb17dc9a7d966b44b343c/instapaper_api-1.0.0-py3-none-any.whl", hash = "sha256:9a4a5d655e32773186581fe53dbff1dc29911f322ef2bd1843f3e02169174fa0", size = 18914, upload-time = "2026-09-29T14:20:24.646Z" },
+]
+
+[[package]]
 name = "instapyper"
 source = { editable = "." }
 dependencies = [
     { name = "authlib" },
     { name = "httpx" },
+    { name = "instapaper-api" },
     { name = "requests" },
     { name = "requests-oauthlib" },
     { name = "typing-extensions" },
@@ -428,6 +438,7 @@ dev = [
 requires-dist = [
     { name = "authlib", specifier = ">=1.2" },
     { name = "httpx", specifier = ">=0.25" },
+    { name = "instapaper-api", specifier = ">=1.0,<2" },
     { name = "keyring", marker = "extra == 'all'", specifier = ">=25.0" },
     { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0" },
     { name = "requests", specifier = ">=2.28" },

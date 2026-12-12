@@ -6,17 +6,9 @@ from urllib.parse import parse_qs
 import pytest
 import responses
 
-from instapyper import (
-    AuthenticationError,
-    Bookmark,
-    BookmarksResponse,
-    Folder,
-    Highlight,
-    Instapaper,
-    InstapaperError,
-    Tag,
-    User,
-)
+from instapyper.client import Instapaper
+from instapyper.exceptions import AuthenticationError, InstapaperError
+from instapyper.models import Bookmark, BookmarksResponse, Folder, Highlight, Tag, User
 
 from .conftest import BASE_URL, CONSUMER_KEY, CONSUMER_SECRET, PASSWORD, USERNAME
 

@@ -25,6 +25,7 @@ dependencies = [
     "httpx>=0.25",
     "authlib>=1.2",
     "typing_extensions>=4.0",
+    "instapaper-api>=1.0,<2",
 ]
 
 [project.optional-dependencies]
