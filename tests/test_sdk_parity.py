@@ -500,6 +500,15 @@ async def test_timeout_is_connection_error(httpx_mock: HTTPXMock) -> None:
             await client.me()
 
 
+async def test_other_request_errors_are_connection_errors(httpx_mock: HTTPXMock) -> None:
+    # DecodingError (a corrupt gzip body, say) is an httpx.RequestError but not a TransportError.
+    assert not issubclass(httpx.DecodingError, httpx.TransportError)
+    httpx_mock.add_exception(httpx.DecodingError("bad gzip"))
+    async with AsyncInstapaper(TOKEN) as client:
+        with pytest.raises(InstapaperConnectionError, match="bad gzip"):
+            await client.me()
+
+
 def test_empty_token_rejected() -> None:
     with pytest.raises(ValueError, match="access_token is required"):
         AsyncInstapaper("")
@@ -537,6 +546,16 @@ def _named_file(_: Path) -> io.BytesIO:
     return f
 
 
+class _BytesPath:
+    """A PathLike whose __fspath__ returns bytes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = bytes(path)
+
+    def __fspath__(self) -> bytes:
+        return self.path
+
+
 def _on_disk(tmp_path: Path) -> Path:
     path = tmp_path / "From Disk.markdown"
     path.write_bytes(b"# from disk")
@@ -553,6 +572,12 @@ UPLOAD_INPUTS: list[tuple[str, Callable[[Path], Any], dict[str, Any]]] = [
     ("unnamed file object, filename given", lambda _: io.BytesIO(b"anon"), {"filename": "f.md"}),
     ("text-mode file object", lambda _: _TextFile("héllo"), {}),
     ("missing path", lambda tmp: tmp / "nope.txt", {}),
+    ("bytes PathLike", lambda tmp: _BytesPath(_on_disk(tmp)), {}),
+    (
+        "bytes PathLike, content_type given",
+        lambda tmp: _BytesPath(_on_disk(tmp)),
+        {"content_type": "text/markdown"},
+    ),
 ]
 
 
@@ -593,3 +618,13 @@ async def test_upload_reads_files_off_the_event_loop(
     async with AsyncInstapaper(TOKEN) as client:
         await client.bookmarks.upload(path)
     assert seen and seen[0] != loop_thread
+
+
+def test_reexports_everything_the_sdk_exports() -> None:
+    import instapyper
+
+    shared = set(instapaper.__all__) - {"__version__"}  # instapyper has its own version
+    missing = shared - set(instapyper.__all__)
+    assert not missing, f"instapyper doesn't re-export {sorted(missing)}"
+    for name in shared:
+        assert getattr(instapyper, name) is getattr(instapaper, name)

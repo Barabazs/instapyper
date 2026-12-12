@@ -34,6 +34,8 @@ from instapaper import (  # noqa: E402
     BookmarkList,
     Folder,
     Highlight,
+    HTTPRequest,
+    HTTPResponse,
     Instapaper,
     InstapaperConnectionError,
     InstapaperError,
@@ -48,6 +50,7 @@ from instapaper import (  # noqa: E402
     ServerError,
     Tag,
     TagChanges,
+    Transport,
     User,
 )
 
@@ -101,6 +104,10 @@ __all__ = [
     "RateLimitError",
     "ServerError",
     "OAuthError",
+    # Custom transports for the sync client
+    "Transport",
+    "HTTPRequest",
+    "HTTPResponse",
     # Utilities
     "html_to_text",
 ]

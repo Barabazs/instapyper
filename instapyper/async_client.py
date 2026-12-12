@@ -92,10 +92,10 @@ def _read_upload(
 ) -> tuple[bytes, str]:
     """The bytes to upload and their filename."""
     if isinstance(file, (str, os.PathLike)):
-        path = str(os.fspath(file))
-        with open(path, "rb") as handle:
+        # Same calls as the SDK, so a path whose __fspath__ returns bytes fails the same way.
+        with open(file, "rb") as handle:  # ty: ignore[no-matching-overload]
             content = handle.read()
-        return content, filename or os.path.basename(path)
+        return content, filename or os.path.basename(os.fspath(file))  # ty: ignore[invalid-return-type]
     if isinstance(file, (bytes, bytearray)):
         content = bytes(file)
         name = None
@@ -210,6 +210,10 @@ class _AsyncRequester:
             )
         except httpx.TransportError as error:
             raise InstapaperConnectionError(f"Could not reach Instapaper: {error}") from error
+        except httpx.RequestError as error:
+            # The rest of httpx's request failures (a body it can't decode, for example): still
+            # an InstapaperError, as the README promises for network problems.
+            raise InstapaperConnectionError(f"Request to Instapaper failed: {error}") from error
 
         data = _decode_body(response.content)
         if not 200 <= response.status_code < 300:
