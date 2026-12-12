@@ -21,7 +21,10 @@ uv run ty check .                  # type checker is astral ty, not mypy
   private helpers rather than importing private SDK names.
 - `instapyper/cli.py`: Typer CLI (`instapyper` entry point) on the SDK's sync client. The token
   resolves `INSTAPAPER_ACCESS_TOKEN` → config `access_token` → config `oauth_token` (a v1 login)
-  → keyring. The config file is written 0600.
+  → keyring. The config file is written 0600 (temp file + `os.replace`, never in place).
+  API text (titles, tags, filenames, error messages) must never reach Rich as markup:
+  `[pdf] Report` loses `[pdf]` and `Why [/b] matters` raises `MarkupError`. Print it through
+  `quiet_print`/`error_with_hint` (which pass `markup=False`) and wrap table cells in `escape()`.
 - `instapyper/xauth.py`: username/password → token bridge, with a stdlib OAuth 1.0a signer.
   Delete it (and `login --password`) in the first release after xAuth shuts off on 2027-09-30.
 - `instapyper/text.py`: `html_to_text`.
@@ -53,7 +56,8 @@ difference and isn't compared.
 ## Testing
 
 Async and xAuth use `pytest-httpx`. CLI tests drive the SDK's real client through a `FakeAPI`
-`Transport` and isolate config (`XDG_CONFIG_HOME`), env vars and keyring per test. Shared
+`Transport` and isolate config (`XDG_CONFIG_HOME`), env vars and keyring per test. Without
+the `api` fixture, any request fails the test instead of reaching the real API. Shared
 payloads live in `tests/payloads.py`. `asyncio_mode = "auto"`, so `@pytest.mark.asyncio` isn't
 needed.
 

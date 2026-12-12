@@ -109,6 +109,16 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         cli, "_set_in_keyring", lambda key, value: keyring.__setitem__(key, value) or True
     )
     monkeypatch.setattr(cli, "_delete_from_keyring", lambda key: keyring.pop(key, None))
+
+    # No test reaches the real API: a test that needs responses uses the api fixture.
+    def offline(request: HTTPRequest) -> HTTPResponse:
+        raise AssertionError(f"Unexpected real request: {request.method} {request.url}")
+
+    monkeypatch.setattr(
+        cli,
+        "Instapaper",
+        lambda token, timeout=30: instapaper.Instapaper(token, transport=offline, timeout=timeout),
+    )
     return keyring
 
 
@@ -266,6 +276,44 @@ class TestLogin:
         assert saved == {"consumer_key": "ck", "access_token": "new-token"}
         assert stat.S_IMODE(os.stat(config_path).st_mode) == 0o600
 
+    def test_existing_readable_config_never_holds_the_token(
+        self, api: FakeAPI, config_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 0644 config from 0.0.7 is replaced by a 0600 file, not written into."""
+        write_config(config_path, {"consumer_key": "ck"})
+        config_path.chmod(0o644)
+        api.on("GET", "/me", ME)
+        real_replace = os.replace
+        seen: list[tuple[int, str]] = []
+
+        def spy(src: str, dst: Path) -> None:
+            # At the moment of the swap: the new file is private and the old one is untouched.
+            seen.append((stat.S_IMODE(os.stat(src).st_mode), config_path.read_text()))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(cli.os, "replace", spy)
+        result = invoke("login", "--token-stdin", input="new-token\n")
+
+        assert result.exit_code == 0, result.output
+        assert seen == [(0o600, json.dumps({"consumer_key": "ck"}))]
+        assert stat.S_IMODE(os.stat(config_path).st_mode) == 0o600
+        assert json.loads(config_path.read_text())["access_token"] == "new-token"
+        assert [p.name for p in config_path.parent.iterdir()] == ["config.json"]
+
+    def test_failed_config_write_keeps_the_old_file(
+        self, config_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_config(config_path, {"access_token": "old"})
+
+        def fail(src: str, dst: Path) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(cli.os, "replace", fail)
+        with pytest.raises(OSError, match="disk full"):
+            cli.save_config({"access_token": "new"})
+        assert json.loads(config_path.read_text()) == {"access_token": "old"}
+        assert [p.name for p in config_path.parent.iterdir()] == ["config.json"]
+
     def test_token_prompt(self, api: FakeAPI, config_path: Path) -> None:
         api.on("GET", "/me", ME)
         result = invoke("login", input="typed-token\n")
@@ -279,6 +327,27 @@ class TestLogin:
         result = invoke("login", "--token-file", str(token_file))
         assert result.exit_code == 0, result.output
         assert json.loads(config_path.read_text())["access_token"] == "file-token"
+
+    @pytest.mark.parametrize("content", ["", "  \n"])
+    def test_empty_token_file(self, api: FakeAPI, tmp_path: Path, content: str) -> None:
+        token_file = tmp_path / "token.txt"
+        token_file.write_text(content)
+        result = invoke("login", "--token-file", str(token_file))
+        assert result.exit_code == 1
+        assert "Token file is empty" in result.stderr
+        assert isinstance(result.exception, SystemExit)  # no traceback
+        assert api.calls == []
+
+    def test_unreadable_token_file(self, tmp_path: Path) -> None:
+        result = invoke("login", "--token-file", str(tmp_path))  # a directory
+        assert result.exit_code == 1
+        assert "Can't read token file" in result.stderr
+
+    def test_empty_prompt(self, api: FakeAPI) -> None:
+        result = invoke("login", input="  \n")
+        assert result.exit_code == 1
+        assert "No access token given" in result.stderr
+        assert api.calls == []
 
     def test_missing_token_file(self, tmp_path: Path) -> None:
         result = invoke("login", "--token-file", str(tmp_path / "nope.txt"))
@@ -377,6 +446,17 @@ class TestLoginPassword:
         result = invoke("login", "-u", "me", "--password-stdin", input="wrong\n")
         assert result.exit_code == 1
         assert "Authentication failed" in result.stderr
+
+    def test_forbidden_hints_at_the_consumer_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail(*args: Any, **kwargs: Any) -> str:
+            raise AuthenticationError(403, "Login refused")
+
+        monkeypatch.setattr(cli, "xauth_access_token", fail)
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_KEY", "ck")
+        monkeypatch.setenv("INSTAPAPER_CONSUMER_SECRET", "cs")
+        result = invoke("login", "-u", "me", "--password-stdin", input="pw\n")
+        assert result.exit_code == 1
+        assert "consumer key is enabled for xAuth" in " ".join(result.stderr.split())
 
     def test_no_input_without_consumer_credentials(self) -> None:
         result = invoke("--no-input", "login", "--password")
@@ -604,6 +684,13 @@ class TestBookmarksAdd:
         result = invoke("bookmarks", "add", "-", input="https://example.com/a\n")
         assert result.exit_code == 0
         assert api.calls[0].body["url"] == "https://example.com/a"
+
+    @pytest.mark.parametrize("url", ["", "   "])
+    def test_empty_url(self, api: FakeAPI, url: str) -> None:
+        result = invoke("bookmarks", "add", url)
+        assert result.exit_code == 2
+        assert "No URL given" in result.stderr
+        assert api.calls == []
 
     def test_json(self, api: FakeAPI) -> None:
         api.on("POST", "/bookmarks", BOOKMARK)
@@ -892,7 +979,7 @@ class TestBookmarksSync:
         result = invoke("bookmarks", "sync", "--since", "1700000000", "--plain")
         assert result.stdout == "changed\t101\tA\thttps://example.com/a\ndeleted\t55\n"
 
-    @pytest.mark.parametrize("since", ["yesterday", "0"])
+    @pytest.mark.parametrize("since", ["yesterday", "0", "²", "٣"])
     def test_bad_since(self, api: FakeAPI, since: str) -> None:
         assert invoke("bookmarks", "sync", "--since", since).exit_code == 2
         assert api.calls == []
@@ -979,3 +1066,92 @@ class TestHighlights:
         result = invoke("highlights", "delete", "101", "9", "--force")
         assert result.exit_code == 0
         assert api.calls[0].path == "/highlights/9"
+
+
+class TestBracketsArePrintedLiterally:
+    """Titles, tags, filenames and server messages print as-is, never as Rich markup."""
+
+    CLOSING = "Why [/b] matters"  # Rich raises MarkupError on a stray closing tag
+    TAGLIKE = "[pdf] Report"  # Rich would drop "[pdf]" as an unknown style
+
+    @pytest.fixture(autouse=True)
+    def wide(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("COLUMNS", "200")  # keep table cells on one line
+
+    def test_add(self, api: FakeAPI) -> None:
+        api.on("POST", "/bookmarks", {**BOOKMARK, "title": self.CLOSING})
+        result = invoke("bookmarks", "add", "https://example.com/a")
+        assert result.exit_code == 0, result.output
+        assert f"Added: {self.CLOSING}" in result.stdout
+
+    def test_upload(self, api: FakeAPI, tmp_path: Path) -> None:
+        api.on("POST", "/bookmarks/upload", {**BOOKMARK, "title": self.TAGLIKE})
+        path = tmp_path / "notes.md"
+        path.write_text("# hi")
+        result = invoke("bookmarks", "upload", str(path))
+        assert result.exit_code == 0, result.output
+        assert f"Uploaded: {self.TAGLIKE}" in result.stdout
+
+    def test_list_table(self, api: FakeAPI) -> None:
+        tagged = {**BOOKMARK, "title": self.TAGLIKE, "tags": [{**TAG, "name": "[/x]"}]}
+        api.on("GET", "/bookmarks", page(tagged, {**BOOKMARK_2, "title": self.CLOSING}))
+        result = invoke("bookmarks", "list")
+        assert result.exit_code == 0, result.output
+        for text in (self.TAGLIKE, self.CLOSING, "[/x]"):
+            assert text in result.stdout
+
+    def test_bookmark_tags(self, api: FakeAPI) -> None:
+        bracketed = {**TAG, "name": "[/x]"}
+        api.on("POST", "/bookmarks/1/tags", {"tags": [bracketed], "created_tags": [bracketed]})
+        result = invoke("bookmarks", "tag", "1", "--add", "[/x]")
+        assert result.exit_code == 0, result.output
+        assert "Created tags: [/x]" in result.stdout
+        assert "Tags on 1: [/x]" in result.stdout
+
+    def test_folders_table(self, api: FakeAPI) -> None:
+        api.on("GET", "/folders", {"folders": [{**FOLDER, "title": self.TAGLIKE}]})
+        result = invoke("folders", "list")
+        assert result.exit_code == 0, result.output
+        assert self.TAGLIKE in result.stdout
+
+    def test_tags(self, api: FakeAPI) -> None:
+        bracketed = {**TAG, "name": "[/x]", "slug": "[/x]"}
+        api.on("POST", "/tags", bracketed)
+        api.on("GET", "/tags", {"tags": [bracketed]})
+        api.on("POST", "/tags/7", {**bracketed, "name": self.CLOSING})
+
+        created = invoke("tags", "create", "[/x]")
+        assert created.exit_code == 0, created.output
+        assert "Created tag: [/x]" in created.stdout
+        listed = invoke("tags", "list")
+        assert listed.exit_code == 0, listed.output
+        assert "[/x]" in listed.stdout
+        renamed = invoke("tags", "rename", "7", self.CLOSING)
+        assert renamed.exit_code == 0, renamed.output
+        assert f"Renamed tag 7 to {self.CLOSING}" in renamed.stdout
+
+    def test_highlights_table(self, api: FakeAPI) -> None:
+        api.on(
+            "GET",
+            "/bookmarks/101/highlights",
+            {"highlights": [{**HIGHLIGHT, "text": self.CLOSING, "note": self.TAGLIKE}]},
+        )
+        result = invoke("highlights", "list", "101")
+        assert result.exit_code == 0, result.output
+        assert self.CLOSING in result.stdout
+        assert self.TAGLIKE in result.stdout
+
+    def test_server_error_message(self, api: FakeAPI) -> None:
+        message = "Bad [/x] request [red]"
+        api.on("POST", "/bookmarks", {"error": {"code": 400, "message": message}}, status=400)
+        result = invoke("bookmarks", "add", "https://example.com/a")
+        assert result.exit_code == 1
+        assert message in result.stderr
+
+    def test_install_hint_keeps_extra_name(
+        self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        api.on("GET", "/me", ME)
+        monkeypatch.setattr(cli, "_keyring_available", lambda: False)
+        result = invoke("login", "--keyring", "--token-stdin", input="t\n")
+        assert "instapyper[keyring]" in result.stderr

@@ -6,12 +6,14 @@ import json
 import os
 import signal
 import sys
+import tempfile
 from pathlib import Path
 from typing import Annotated
 
 try:
     import typer
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
 except ImportError:
     print(
@@ -161,7 +163,7 @@ def completion(
         print(result.stdout)
     except subprocess.CalledProcessError:
         # Fallback: provide manual instructions
-        console.print(f"[yellow]Could not auto-generate completion for {shell}.[/yellow]")
+        console.print(f"[yellow]Could not auto-generate completion for {escape(shell)}.[/yellow]")
         console.print("\nTo enable completion, run:")
         if shell_lower == "bash":
             console.print('  eval "$(instapyper --install-completion bash)"')
@@ -299,29 +301,34 @@ def print_with_pager(renderable: object, item_count: int, threshold: int = 25) -
         console.print(renderable)
 
 
+# These helpers print their text literally, never as Rich markup: titles, tags, filenames and
+# server messages can contain square brackets ("[pdf] Report", "Why [/b] matters"), which Rich
+# would otherwise swallow or fail on with a MarkupError.
+
+
 def verbose_print(message: str) -> None:
     """Print message only in verbose mode."""
     if _verbose:
-        console.print(f"[dim]{message}[/dim]")
+        console.print(message, style="dim", markup=False)
 
 
 def debug_print(message: str) -> None:
     """Print message only in debug mode."""
     if _debug:
-        err_console.print(f"DEBUG: {message}")
+        err_console.print(f"DEBUG: {message}", markup=False)
 
 
-def quiet_print(message: str) -> None:
+def quiet_print(message: str, style: str | None = None) -> None:
     """Print message unless in quiet mode."""
     if not _quiet:
-        console.print(message)
+        console.print(message, style=style, markup=False)
 
 
 def error_with_hint(error: str, hint: str | None = None) -> None:
     """Print an error message with an optional hint."""
-    err_console.print(f"[red]{error}[/red]")
+    err_console.print(error, style="red", markup=False)
     if hint:
-        err_console.print(f"Hint: {hint}")
+        err_console.print(f"Hint: {hint}", markup=False)
 
 
 def handle_error(e: InstapaperError, hint: str | None = None) -> None:
@@ -330,7 +337,7 @@ def handle_error(e: InstapaperError, hint: str | None = None) -> None:
         import traceback
 
         err_console.print("DEBUG: Stack trace:")
-        err_console.print(traceback.format_exc())
+        err_console.print(traceback.format_exc(), markup=False)
     error_with_hint(str(e), hint)
 
 
@@ -354,11 +361,18 @@ def save_config(config: dict) -> None:
     """Save config to file."""
     config_path = get_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    # The file holds a bearer token that doesn't expire: keep it private to the user.
-    fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(config, indent=2))
-    config_path.chmod(0o600)
+    # The file holds a bearer token that doesn't expire, so it must never be readable by others,
+    # not even briefly. mkstemp creates the temp file 0600 before anything is written, and the
+    # rename swaps it in atomically: an existing 0644 file from an older version is replaced,
+    # not written into, and a crash can't leave a truncated config behind.
+    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(config, indent=2))
+        os.replace(tmp_name, config_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 # Keyring support
@@ -484,7 +498,15 @@ def _read_secret_file(path: Path, what: str) -> str:
     if not path.exists():
         error_with_hint(f"{what} file not found: {path}", "Check the file path is correct.")
         raise typer.Exit(1) from None
-    return path.read_text().strip()
+    try:
+        value = path.read_text().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        error_with_hint(f"Can't read {what.lower()} file {path}: {e}")
+        raise typer.Exit(1) from None
+    if not value:
+        error_with_hint(f"{what} file is empty: {path}")
+        raise typer.Exit(1) from None
+    return value
 
 
 def _resolve_folder(client: Instapaper, folder_str: str) -> int:
@@ -656,6 +678,9 @@ def login(
         )
     else:
         token = _read_token(token_file, token_stdin)
+    if not token:
+        error_with_hint("No access token given.", f"Generate one at {TOKEN_PAGE}")
+        raise typer.Exit(1) from None
 
     client = Instapaper(token, timeout=_timeout)
     try:
@@ -759,10 +784,13 @@ def _xauth_login(
                 consumer_key, consumer_secret, username, password, timeout=_timeout
             )
     except AuthenticationError as e:
-        error_with_hint(
-            f"Authentication failed: {e}",
-            "Check your username/email and password.",
-        )
+        hint = "Check your username/email and password."
+        if e.status == 403:
+            hint = (
+                "Check your username/email and password, and that your consumer key "
+                "is enabled for xAuth."
+            )
+        error_with_hint(f"Authentication failed: {e}", hint)
         raise typer.Exit(1) from None
     except InstapaperError as e:
         handle_error(e)
@@ -843,7 +871,7 @@ def user() -> None:
         handle_error(e)
         raise typer.Exit(1) from None
     console.print(f"User ID: {me.id}")
-    console.print(f"Username: {me.username}")
+    console.print(f"Username: {me.username}", markup=False)
     if me.premium is None:
         premium = "[dim]Unknown[/dim]"
     else:
@@ -911,7 +939,7 @@ def _print_bookmarks(
         console.print("[dim]No bookmarks found.[/dim]")
         return
 
-    table = Table(title=title)
+    table = Table(title=escape(title))
     table.add_column("ID", style="cyan", no_wrap=True)
     table.add_column("Title", style="white", max_width=50)
     table.add_column("♥", style="red", justify="center")
@@ -922,7 +950,8 @@ def _print_bookmarks(
         liked = "♥" if b.liked else ""
         progress = f"{b.progress.percentage:.0%}" if b.progress.percentage > 0 else ""
         tags = _truncate(",".join(t.name for t in b.tags), 30)
-        table.add_row(str(b.id), _truncate(b.title or b.url, 50), liked, progress, tags)
+        title_cell = escape(_truncate(b.title or b.url, 50))
+        table.add_row(str(b.id), title_cell, liked, progress, escape(tags))
 
     print_with_pager(table, len(bookmarks))
 
@@ -1043,6 +1072,10 @@ def bookmarks_add(
                 "Pipe a URL: echo 'https://...' | instapyper bookmarks add -",
             )
             raise typer.Exit(2) from None  # Exit 2 for bad arguments
+    url = url.strip()
+    if not url:
+        error_with_hint("No URL given.", "Usage: instapyper bookmarks add URL")
+        raise typer.Exit(2) from None
 
     client = get_client()
     try:
@@ -1487,12 +1520,13 @@ def bookmarks_text(
 
 def _parse_since(value: str) -> int:
     """A Unix timestamp or an ISO 8601 date/time (naive values are local time)."""
-    if value.isdigit():
+    # isdigit() alone also accepts characters like "²", which int() rejects.
+    if value.isascii() and value.isdigit():
         since = int(value)
     else:
         try:
             since = int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             error_with_hint(
                 f"Invalid --since value: {value}",
                 "Use a Unix timestamp or an ISO date, e.g. 2026-12-01 or 2026-12-01T09:00:00Z.",
@@ -1556,7 +1590,7 @@ def bookmarks_sync(
     _print_bookmarks(changes.bookmarks, "Changed bookmarks", False, False)
     if changes.deleted_ids:
         console.print("Deleted: " + ", ".join(str(i) for i in changes.deleted_ids))
-    quiet_print(f"[dim]Next time: --since {synced_at}[/dim]")
+    quiet_print(f"Next time: --since {synced_at}", style="dim")
 
 
 # Folder commands
@@ -1615,7 +1649,7 @@ def folders_list(
 
     for f in folders:
         public = "✓" if f.public else ""
-        table.add_row(str(f.id), f.title, f.slug, str(f.count), public)
+        table.add_row(str(f.id), escape(f.title), escape(f.slug), str(f.count), public)
 
     console.print(table)
 
@@ -1790,7 +1824,7 @@ def tags_list(
     table.add_column("Slug", style="dim")
     table.add_column("Count", justify="right")
     for t in tags:
-        table.add_row(str(t.id), t.name, t.slug, str(t.count))
+        table.add_row(str(t.id), escape(t.name), escape(t.slug), str(t.count))
     print_with_pager(table, len(tags))
 
 
@@ -1904,7 +1938,12 @@ def highlights_list(
     table.add_column("Note", style="dim", max_width=40)
 
     for h in highlights:
-        table.add_row(str(h.id), _truncate(h.text, 60), str(h.position), _truncate(h.note, 40))
+        table.add_row(
+            str(h.id),
+            escape(_truncate(h.text, 60)),
+            str(h.position),
+            escape(_truncate(h.note, 40)),
+        )
 
     print_with_pager(table, len(highlights))
 

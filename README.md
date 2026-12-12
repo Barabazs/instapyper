@@ -142,6 +142,8 @@ password)` exchange a password for an access token. Both warn that they are depr
 **CLI:** `star`/`unstar` are now `like`/`unlike`, and `-F starred`/`-F unread` are now
 `-F liked`/`-F home`. The old names still work in 0.0.8 with a warning. `--json` output uses the
 v2 field names (`id`, `liked`, nested `progress`). Folder order positions start at 1.
+`bookmarks list --tag` now searches the whole account on its own, so it can no longer be
+combined with `--all` or `-F` (that exits 2): drop `--all` from scripts that used both.
 
 ## Imports: `instapaper` vs `instapyper`
 
