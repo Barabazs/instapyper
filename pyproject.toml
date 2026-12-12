@@ -68,6 +68,7 @@ path = "instapyper/__init__.py"
 exclude = [
     "AGENTS.md",
     ".github",
+    "docs",
 ]
 
 [tool.ruff]
