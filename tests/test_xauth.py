@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import httpx
 import pytest
 
 from instapyper import APIError, AuthenticationError, InstapaperConnectionError, xauth_access_token
-from instapyper.xauth import XAUTH_URL
+from instapyper.xauth import XAUTH_URL, oauth1_signature
 
 if TYPE_CHECKING:
     from pytest_httpx import HTTPXMock
@@ -37,8 +38,58 @@ def test_returns_oauth_token_and_signs_request(httpx_mock: HTTPXMock) -> None:
     }
     auth = request.headers["Authorization"]
     assert auth.startswith("OAuth ")
-    assert 'oauth_consumer_key="ck"' in auth
-    assert "oauth_signature=" in auth
+    header = {k: unquote(v) for k, v in re.findall(r'(\w+)="([^"]*)"', auth)}
+    assert header["oauth_consumer_key"] == "ck"
+    assert header["oauth_signature_method"] == "HMAC-SHA1"
+    signature = header.pop("oauth_signature")
+    signed = {**header, **{k: v[0] for k, v in form.items()}}
+    assert signature == oauth1_signature("POST", XAUTH_URL, signed, "cs")
+
+
+def test_signature_known_vector() -> None:
+    """The example request from Twitter's OAuth 1.0a guide. The expected value was checked
+    against authlib's RFC 5849 implementation."""
+    params = {
+        "status": "Hello Ladies + Gentlemen, a signed OAuth request!",
+        "include_entities": "true",
+        "oauth_consumer_key": "xvz1evFS4wEEPTGEFPHBog",
+        "oauth_nonce": "kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg",
+        "oauth_signature_method": "HMAC-SHA1",
+        "oauth_timestamp": "1318622958",
+        "oauth_token": "370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb",
+        "oauth_version": "1.0",
+    }
+    signature = oauth1_signature(
+        "POST",
+        "https://api.twitter.com/1.1/statuses/update.json",
+        params,
+        "kAcSOqF21Fu85e7zjz7ZN2U4ZRhfV3WpwPAoE3Z7kBw",
+        "LswwdoUaIvS8ltyTt5jkRh4J50vUPVVHtR2YPi5kE",
+    )
+    assert signature == "hCtSmYh+iHYCEqBWrE7C7hYmtUk="
+
+
+@pytest.mark.parametrize(
+    ("url", "extra"),
+    [
+        ("HTTPS://Example.COM:443/p", {}),  # default port dropped, scheme and host lowercased
+        ("https://example.com/p?b=2&a=1", {"a": "1", "b": "2"}),  # query joins the params
+    ],
+)
+def test_signature_normalizes_url(url: str, extra: dict[str, str]) -> None:
+    base = {"oauth_consumer_key": "k", **extra}
+    assert oauth1_signature("GET", url, {"oauth_consumer_key": "k"}, "s") == oauth1_signature(
+        "GET", "https://example.com/p", base, "s"
+    )
+
+
+def test_signature_encodes_reserved_characters() -> None:
+    """Values with characters that urlencode leaves alone (or turns into '+') must differ."""
+    plain = oauth1_signature("POST", XAUTH_URL, {"x": "a b"}, "s")
+    assert plain != oauth1_signature("POST", XAUTH_URL, {"x": "a+b"}, "s")
+    assert oauth1_signature("POST", XAUTH_URL, {"x": "it's"}, "s'") != oauth1_signature(
+        "POST", XAUTH_URL, {"x": "its"}, "s"
+    )
 
 
 def test_warns_deprecated(httpx_mock: HTTPXMock) -> None:

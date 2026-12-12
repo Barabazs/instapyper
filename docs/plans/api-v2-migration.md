@@ -67,8 +67,9 @@ instapyper/
 
 Removed: `client.py`, `models.py`, `exceptions.py`.
 Dependencies: add `instapaper-api>=1.1,<2`. Drop `requests`, `requests-oauthlib` and
-`typing_extensions` if nothing else needs it. Keep `httpx`. Keep `authlib` only for `xauth.py`,
-and drop it when the bridge goes.
+`typing_extensions` if nothing else needs it. Keep `httpx`. Drop `authlib` too: `xauth.py` signs
+its one request with a small stdlib OAuth 1.0a HMAC-SHA1 signer. (Changed during Phase 4: a fresh
+install resolves authlib 1.9, which prints a deprecation warning about httpx on every import.)
 
 ### Async client
 
