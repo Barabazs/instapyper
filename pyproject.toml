@@ -57,11 +57,6 @@ build-backend = "hatchling.build"
 [tool.uv]
 # 7-day dependency cooldown (supply chain protection)
 exclude-newer = "1 week"
-# instapaper-api 1.1.0 (uploaded 2026-12-07T19:46Z) exempted, one time: reviewed 2026-12-12. The
-# wheel matches the sdist and the GitHub v1.1.0 tag byte for byte, PyPI provenance shows trusted
-# publishing from Instapaper/instapaper-api-python, still no runtime deps, and the diff from 1.0.0
-# only adds bookmarks.upload() and two BookmarkCategory values. Drop on or after 2026-12-15.
-exclude-newer-package = { instapaper-api = "2026-12-07T20:00:00Z" }
 
 [tool.hatch.version]
 path = "instapyper/__init__.py"
